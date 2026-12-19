@@ -16,6 +16,7 @@
 
 #include "ane.h"
 #include "ane_tm.h"
+#include "ane_submit.h"
 
 #define CMD_BUF_BDX 0
 #define KRN_BUF_BDX 1
@@ -262,13 +263,18 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		if (args->handles[bdx]) {
 			bo = bo_lookup(file, args->handles[bdx]);
 			buffers[bdx] = bo;
-			if (!bo || !bo->iova ||
-			    ((bdx == CMD_BUF_BDX) &&
-			     (args->tsk_size >= (bo->npages << ane->shift))))
+			if (!bo || !bo->iova)
 				goto put_buffers;
 			req.bar[bdx] = lower_32_bits(bo->iova);
 		}
 	}
+
+	btsp = bo_lookup(file, args->btsp_handle);
+	if (!btsp || !btsp->iova ||
+	    ane_check_sizes(args->td_count, args->td_size, args->tsk_size,
+			    buffers[CMD_BUF_BDX]->base.size, btsp->base.size))
+		goto put_buffers;
+	req.btsp_iova = lower_32_bits(btsp->iova);
 
 	/*
 	 * The microcode and weights are packed @ 16 gran for bank aligned
@@ -277,11 +283,6 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	 */
 	req.bar[KRN_BUF_BDX] =
 		req.bar[CMD_BUF_BDX] + round_up(args->tsk_size, ANE_CMD_GRAN);
-
-	btsp = bo_lookup(file, args->btsp_handle);
-	if (!btsp)
-		goto put_buffers;
-	req.btsp_iova = lower_32_bits(btsp->iova);
 
 	mutex_lock(&ane->engine_lock);
 
