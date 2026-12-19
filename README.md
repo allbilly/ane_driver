@@ -207,6 +207,56 @@ at load time. **Do not pass the generated `ane.dtbo` directly to a boot loader
 or a generic overlay loader.** The embedded overlay has no dependency on
 `/__symbols__`, so it works with stock Asahi DTBs that lack symbol tables.
 
+## Width-64 guard: host validation only
+
+`ane_guard.c` implements a separate, kernel-buildable transaction policy
+for the base-M1 Apple width-64 sum. It has **no registered hardware
+backend or ioctl**. Existing submissions still use `ane_drv.c` and
+`ane_tm.c`. Building this source does not enable experimental execution.
+
+`make test` needs a C11 compiler and OpenSSL development headers for the
+host SHA-256 check. The kernel object uses the kernel SHA-256 implementation.
+To exercise the exact command in addition to the synthetic lifecycle tests,
+use the extracted [compiler run](https://github.com/allbilly/Apple-Neural-Engine/actions/runs/50530535184)
+after verifying the ZIP SHA-256
+`d2e2624a3205409dc9e0f853038065513dab7585d6e9718ae0fd97ad1a80ceb9`:
+
+```sh
+ANE_T2_HWX="$extracted/bundles/reduce_probe_sum_ax3_1x1x1x64/0.hwx" make test
+```
+
+The host backend uses ordinary memory and synthetic events. The exact
+fixture test checks the pinned 504-byte Apple task and NID-only bootstrap,
+zero constants and command padding, the 128-byte input extent and initial
+destination fill. It deliberately changes nine bytes in separate trials.
+It does not establish that an accelerator wrote a numerical result.
+
+The engine owner must serialize transactions, supply sealed private pages
+with verified physical backing, and keep device, domain, power and page
+references alive until `release`. `exclusive` must prove an empty dedicated
+address space before mapping and after teardown. `verify_domain` must
+check the actual translations and permissions. Only the output page may
+be writable by DMA. A 16 KiB DART page is larger than the 64-byte output
+row: checking the tail after synchronization detects overrun within that
+page but cannot prevent it. The normal shared GEM mappings do not meet
+this contract.
+
+The candidate completion rule requires one terminal record on each line
+after a prelaunch fence, queue 4, NID `0x40`, task 0, idle, no pending work
+and no faults. The event format follows the archived FreeANE prototype.
+The backend must prove a common monotonic clock for samples and extended
+event timestamps, handle rollover and report all DART/TM errors. Neither
+the event interpretation nor the clock has been validated on silicon.
+Do not substitute a host timestamp taken while draining an old event.
+
+Timeout and ambiguous completion retain all mappings. Reset retirement
+requires a verified power-down and power-up, domain checks and an empty,
+quiet queue before reverse unmapping. Partial map/unmap, failed reset or
+uncertain teardown keeps resources quarantined. Successful retirement
+never reopens the engine. There is no verified reset provider yet. A future
+backend must also demonstrate safe close, suspend, unbind and removal
+while resources are held. Do not install this as a qualification fix.
+
 ## Source and validation
 
 The KMD is derived from the local `allbilly/libane` checkout at

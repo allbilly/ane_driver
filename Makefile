@@ -1,7 +1,7 @@
 ifneq ($(KERNELRELEASE),)
 ccflags-y += -I$(src)
 obj-m := ane.o ane_dt.o
-ane-y := ane_drv.o ane_tm.o
+ane-y := ane_drv.o ane_tm.o ane_guard.o
 $(obj)/ane_dt.o: $(src)/overlay_blob.h
 else
 KVER ?= $(shell uname -r)
@@ -11,7 +11,7 @@ PYTHON ?= python3
 MODULE_DIR := /lib/modules/$(KVER)/extra/ane
 DKMS_VERSION := $(shell sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' dkms.conf)
 DKMS_SRC := $(DESTDIR)/usr/src/ane-$(DKMS_VERSION)
-DKMS_FILES := Makefile dkms.conf ane.h ane_tm.h ane_submit.h ane_drv.c ane_tm.c \
+DKMS_FILES := Makefile dkms.conf ane.h ane_tm.h ane_submit.h ane_drv.c ane_tm.c ane_guard.h ane_guard.c \
               ane_dt.c ane-overlay.dts embed-overlay.py 99-ane.rules
 
 .PHONY: all check-kernel install uninstall clean
@@ -22,7 +22,9 @@ all: check-kernel overlay_blob.h
 test:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/submit.c -o "$$tmp/submit"; \
-	"$$tmp/submit"
+	"$$tmp/submit"; \
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/guard.c -lcrypto -o "$$tmp/guard"; \
+	"$$tmp/guard"
 
 # Never copy local binaries, previous kernel builds, Git metadata or logs.
 dkms-source:
