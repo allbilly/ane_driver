@@ -41,6 +41,8 @@ struct ane_event {
 struct ane_guard_ops {
 	/* Return zero only for an exclusive, empty domain with pinned snapshots. */
 	int (*exclusive)(void *ctx);
+	/* -ECANCELED certifies no translation was installed in a still-detached
+	 * domain. Any other error leaves ownership uncertain. */
 	int (*map)(void *ctx, u64 iova, u64 physical, enum ane_access access);
 	/* Zero only after exactly one page was removed. */
 	int (*unmap)(void *ctx, u64 iova);
@@ -73,6 +75,7 @@ struct ane_guard {
  * QUARANTINED retains ownership. poll returns 1 only on validated completion,
  * 0 when pending, negative on error. An expired deadline always wins.
  */
+int ane_guard_validate(const struct ane_region *regions);
 int ane_guard_begin(struct ane_guard *g, const struct ane_guard_ops *ops,
 		    void *ctx, const struct ane_region *regions);
 int ane_guard_poll(struct ane_guard *g, bool expired);

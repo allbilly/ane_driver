@@ -257,6 +257,17 @@ never reopens the engine. There is no verified reset provider yet. A future
 backend must also demonstrate safe close, suspend, unbind and removal
 while resources are held. Do not install this as a qualification fix.
 
+`ane_private.c` and `ane_private.h` add a detached private-buffer DMA backend
+(`ane_private_stage`, `ane_private_discard`) verified by `tests/private.c`.
+It allocates sealed per-job pages with `alloc_pages_exact` and a separate
+`iommu_paging_domain_alloc` domain with unmapped guard pages between regions,
+rolls back proven mappings in reverse order on `-ECANCELED`, and permanently
+retains resources under quarantine on partial map, short unmap, or timeout.
+The host tests and AddressSanitizer/UndefinedBehaviorSanitizer runs passed
+against the pinned T2 HWX fixture. There is no domain attachment, MMIO or
+submission path here; in-kernel `verify_private` intentionally returns
+`-EOPNOTSUPP`.
+
 ## Source and validation
 
 The KMD is derived from the local `allbilly/libane` checkout at

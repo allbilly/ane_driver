@@ -134,8 +134,15 @@ static int guard_start(struct ane_guard *g)
 		for (unsigned int j = 0; j < r->size / PAGE_BYTES; j++) {
 			u64 addr = r->iova + j * PAGE_BYTES;
 
-			/* Failed map may have installed a partial translation. */
-			if (g->ops->map(g->ctx, addr, r->physical[j], access)) {
+			int rc = g->ops->map(g->ctx, addr, r->physical[j], access);
+
+			if (rc == -ECANCELED) {
+				/* No launch. Roll back only proven mappings in reverse. */
+				if (release_pages(g, true))
+					return -EIO;
+				return -ECANCELED;
+			}
+			if (rc) {
 				g->uncertain = true;
 				return quarantine(g, -EIO);
 			}
@@ -153,6 +160,13 @@ static int guard_start(struct ane_guard *g)
 	return 0;
 }
 
+int ane_guard_validate(const struct ane_region *regions)
+{
+	if (!regions || guard_regions(regions))
+		return -EINVAL;
+	return guard_payload(regions);
+}
+
 int ane_guard_begin(struct ane_guard *g, const struct ane_guard_ops *ops,
 		    void *ctx, const struct ane_region *regions)
 {
@@ -162,7 +176,7 @@ int ane_guard_begin(struct ane_guard *g, const struct ane_guard_ops *ops,
 		return -EINVAL;
 	if (g->phase != AG_READY || ops->exclusive(ctx))
 		return -EBUSY;
-	if (guard_regions(regions) || guard_payload(regions))
+	if (ane_guard_validate(regions))
 		return -EINVAL;
 	*g = (struct ane_guard){ .phase = AG_HELD, .ops = ops, .ctx = ctx,
 				 .last_sample = g->last_sample };
