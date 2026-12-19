@@ -10,7 +10,7 @@ import sys
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent.parent / "ane"
 CASES = [("elementwise", mode) for mode in ("add", "mul", "max", "min", "sq")]
 CASES += [(name, "") for name in ("relu", "conv", "gemm", "concat", "sigmoid")]
 

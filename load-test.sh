@@ -2,7 +2,7 @@
 # Install already built modules and test the runtime overlay on the running M1.
 set -euo pipefail
 task_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-task_root=$(dirname -- "$task_dir")
+task_root=$(dirname -- "$task_dir")/ane
 task_kernel=$(uname -r)
 task_user=${SUDO_USER:-$(id -un)}
 task_started=$(date '+%Y-%m-%d %H:%M:%S')
@@ -12,6 +12,7 @@ if [[ $EUID != 0 ]]; then
     echo "Run with sudo: $0" >&2
     exit 1
 fi
+[[ -d "$task_root/examples" ]] || { echo "Missing $task_root/examples" >&2; exit 1; }
 for module in ane ane_dt; do
     task_vermagic=$(modinfo -F vermagic "$task_dir/$module.ko")
     [[ ${task_vermagic%% *} == "$task_kernel" ]] || {

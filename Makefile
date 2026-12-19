@@ -10,9 +10,16 @@ DTC ?= dtc
 PYTHON ?= python3
 MODULE_DIR := /lib/modules/$(KVER)/extra/ane
 
-.PHONY: all install uninstall clean
-all: overlay_blob.h
+.PHONY: all check-kernel install uninstall clean
+all: check-kernel overlay_blob.h
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+
+check-kernel:
+	@release=$$(cat "$(KDIR)/include/config/kernel.release") || exit 1; \
+	if [ "$$release" != "$(KVER)" ]; then \
+		echo "Kernel mismatch: requested $(KVER), $(KDIR) provides $$release" >&2; exit 1; \
+	fi
+	@test -s "$(KDIR)/Module.symvers" || { echo "Missing $(KDIR)/Module.symvers" >&2; exit 1; }
 
 ane.dtbo: ane-overlay.dts Makefile
 	$(DTC) -Wno-interrupts_property -Wno-interrupt_provider -Wno-power_domains_property -I dts -O dtb -o $@ $<
@@ -21,6 +28,10 @@ overlay_blob.h: ane.dtbo embed-overlay.py
 	$(PYTHON) embed-overlay.py $< $@
 
 install: all
+	@for module in ane.ko ane_dt.ko; do \
+		version=$$(modinfo -F vermagic "./$$module") || exit 1; \
+		[ "$${version%% *}" = "$(KVER)" ] || { echo "$$module kernel mismatch" >&2; exit 1; }; \
+	done
 	install -d $(MODULE_DIR)
 	install -m 644 ane.ko ane_dt.ko $(MODULE_DIR)/
 	install -D -m 644 99-ane.rules /etc/udev/rules.d/99-ane.rules

@@ -9,3 +9,5 @@ ane.dtbo
 overlay_blob.h
 .tmp_versions/
 test-output/
+previous-*/
+__pycache__/

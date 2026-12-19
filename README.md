@@ -1,6 +1,6 @@
 # ANE runtime device tree overlay and loadable KMD
 
-The KMD has always been a loadable module. Stock Asahi device trees omit its
+This standalone driver was extracted from [allbilly/ane](https://github.com/allbilly/ane/blob/ec00e48bb3312b5df4a63dfd2fa48a9a42334ac2/kmod/README.md). Stock Asahi device trees omit its
 ANE, DART and six power controller nodes. This package supplies those resources
 with a runtime overlay; the kernel image and boot DTB do not need to be rebuilt.
 
@@ -18,11 +18,15 @@ matching `uname -r`**. On Fedora Asahi, the matching package is normally
 `KDIR=/path/to/linux`. This build uses its own ANE UAPI header and does not write
 into the kernel source or headers.
 
+The build checks `include/config/kernel.release` against `KVER` and requires
+`Module.symvers`. For a compile-only check against another installed kernel,
+use `make KVER=<release>`. Never load that build on a different kernel.
+
 From the repository root:
 
 ```bash
-make -C kmod -j"$(nproc)"
-sudo make -C kmod install
+make -j"$(nproc)"
+sudo make install
 sudo modprobe ane
 ls -l /dev/accel/
 ```
@@ -51,22 +55,24 @@ sudo setfacl -m "u:$USER:rw" /dev/accel/accel0
 
 ## Test on this machine
 
-With NumPy available in `.venv`, run:
+The numerical checks use `../ane/examples` from a sibling checkout of
+[allbilly/ane](https://github.com/allbilly/ane) with NumPy in `../ane/.venv`.
+On an idle test machine with matching modules, run:
 
 ```bash
-sudo ./kmod/load-test.sh
+sudo ./load-test.sh
 ```
 
 The script installs the two already built modules for the running kernel,
 loads them with `modprobe`, grants the invoking user a device ACL, and compares
 ADD, MUL, MAX, MIN, SUMSQ, RELU, CONV, GEMM, CONCAT and SIGMOID against expected
 results. It checks submission after autosuspend, then unloads and reloads
-the KMD and repeats the numerical checks. Logs are in `kmod/test-output/`.
+the KMD and repeats the numerical checks. Logs are in `test-output/`.
 The script also fails on new kernel warnings, translation faults or unhandled
 interrupts, even if the numerical checks pass.
 Use `ANE_TEST_PYTHON=/path/to/python` when NumPy is in another environment.
 
-After loading the driver, GPT-2 can be checked as the normal user:
+After loading the driver, check GPT-2 as a normal user from `../ane`:
 
 ```bash
 gpt2/.venv/bin/python gpt2/gpt2.py verify --backend ane --all-kernels
@@ -79,15 +85,15 @@ OPENBLAS_NUM_THREADS=1 gpt2/.venv/bin/python gpt2/training/asahi.py train \
 On this machine all 49 inference kernels and generation parity passed, all
 54 training fixtures from ANEForge and Orion matched exactly, and ten full
 GPT-2 Adam updates reduced fixed-batch loss from 4.42788 to 0.000207.
-[Training instructions and timing scope](../gpt2/training/README-asahi.md)
+[Training instructions and timing scope](https://github.com/allbilly/ane/blob/ec00e48bb3312b5df4a63dfd2fa48a9a42334ac2/gpt2/training/README-asahi.md)
 describe the ANE/CPU split and captured-reference checks.
 
 ## Rebuild only the driver
 
 ```bash
 sudo modprobe -r -i ane
-make -C kmod -j"$(nproc)"
-sudo make -C kmod install
+make -j"$(nproc)"
+sudo make install
 sudo modprobe ane
 ```
 
@@ -112,7 +118,7 @@ and does not change the submission ABI or task registers.
 To load the locally built profiling driver while retaining the existing overlay:
 
 ```sh
-sudo rmmod ane && sudo insmod "$PWD/kmod/ane.ko" profile_submit=1
+sudo rmmod ane && sudo insmod "$PWD/ane.ko" profile_submit=1
 sudo setfacl -m "u:$USER:rw" /dev/accel/accel0
 cat /sys/module/ane/parameters/profile_last
 ```
@@ -128,7 +134,7 @@ On this M1, the unchanged 1,779-task Whisper stream was profiled on all three
 clips with bitwise output checks. Median dispatch was 14.20 ms, including
 14.16 ms in completion wait, 0.009 ms enqueue and 0.011 ms IRQ drain. Thus
 enqueue and IRQ cleanup do not explain the Mac execution gap. See
-[`whisper/results/asahi-fast-20261007.json`](../whisper/results/asahi-fast-20261007.json)
+[`whisper/results/asahi-fast-20261007.json`](https://github.com/allbilly/ane/blob/ec00e48bb3312b5df4a63dfd2fa48a9a42334ac2/whisper/results/asahi-fast-20261007.json)
 for scope, repetition counts and the CPU/core-load controls.
 
 `ane-overlay.dts` contains external phandle markers that the module resolves
@@ -178,7 +184,7 @@ table. The corrected build omits `dtc -@`, retains `__local_fixups__`, and the
 embedding script rejects exported symbols or external symbol fixups.
 
 DeepWiki was consulted for the nine repositories listed in
-[REFERENCE.md](../REFERENCE.md).
+[REFERENCE.md](https://github.com/allbilly/ane/blob/ec00e48bb3312b5df4a63dfd2fa48a9a42334ac2/REFERENCE.md).
 [The query result](https://deepwiki.com/search/we-are-implementing-an-outoftr_678e1254-d4e7-47f6-97db-8be9024bc35c)
 points to `eiln/ane` for the Linux KMD; those reference projects did not supply
 a Linux runtime overlay implementation.
