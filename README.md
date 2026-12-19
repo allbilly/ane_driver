@@ -22,7 +22,8 @@ The build checks `include/config/kernel.release` against `KVER` and requires
 `Module.symvers`. For a compile-only check against another installed kernel,
 use `make KVER=<release>`. Never load that build on a different kernel.
 
-From the repository root:
+Choose either the manual installation below or [DKMS](#dkms). Do not mix
+them for the same kernel. For manual installation from the repository root:
 
 ```bash
 make -j"$(nproc)"
@@ -52,6 +53,70 @@ start a new login session, or grant a temporary ACL:
 ```bash
 sudo setfacl -m "u:$USER:rw" /dev/accel/accel0
 ```
+
+## DKMS
+
+For a fresh base M1 installation, install DKMS and the build dependencies
+above. On Fedora Asahi with the distribution kernel:
+
+```bash
+sudo dnf install dkms gcc make dtc python3 kernel-16k-devel
+make check-kernel
+make test
+sudo make dkms-install
+dkms status -m ane
+sudo modprobe ane
+ls -l /dev/accel/
+python3 topology.py
+```
+
+Stop if the kernel check fails. A newly installed development package may
+target a newer kernel than the one currently running. For a custom kernel,
+pass `KVER=<release> KDIR=/path/to/prepared/tree` to `make check-kernel`
+and `sudo make dkms-install`. Future kernel package hooks need matching
+development trees available at `/lib/modules/<release>/build`.
+
+`dkms-install` stages a source-only snapshot under `/usr/src/ane-0.1.0`,
+registers both `ane_dt` and `ane`, and installs the shared udev rule.
+DKMS rebuilds the overlay from the DTS when it builds for another supported
+kernel. `AUTOINSTALL` relies on the distribution's DKMS hooks; it does not
+load modules or replace a running overlay. Check `dkms status -m ane` after
+updates. If needed, run `sudo dkms autoinstall -k <release>` before rebooting.
+Follow the distribution's module-signing policy if signature enforcement
+is enabled.
+
+The target refuses an existing manual installation in `extra/ane` or an
+existing source snapshot. Before migrating, preserve working binaries,
+confirm the target headers match, and plan a maintenance reboot. Do not
+use `load-test.sh` for DKMS: it installs manual copies. To retry a failed
+build with an already registered snapshot, inspect its `make.log`, correct
+the build prerequisites and use `sudo dkms install ane/0.1.0 -k <release>`.
+After a successful retry install `99-ane.rules` in `/etc/udev/rules.d/`
+and reload the rules with `sudo udevadm control --reload-rules`.
+
+To retire this DKMS version, stop clients, run `sudo make dkms-remove`
+from the same source version and reboot. This removes the version for **all**
+kernels and deletes its staged source files. The shared udev rule remains;
+remove it only when no other ANE installation uses it. Bump `PACKAGE_VERSION`
+in `dkms.conf` when releasing changed sources. This package version is
+independent of the DRM ABI.
+
+### Build and diagnostic checks
+
+`make test` exercises the submission size checks on the host without
+opening the device. `python3 topology.py` reads T8103 device-tree and
+supplier links after loading the overlay. It cannot verify actual power
+state. These checks derive from the
+[archived experiment](https://github.com/allbilly/Apple-Neural-Engine/commit/ab7226d217d0e0e6f9eb8a366744b5867a4eb51f).
+The driver checks the first descriptor, minimum chain space, bootstrap
+capacity and aligned command boundary. It does not validate individual
+instructions or qualify experimental workloads.
+
+For an isolated build, use `make dkms-source DESTDIR=/path/to/empty/stage`
+and point `dkms add` and `dkms build` at that `usr/src` directory with
+`--sourcetree` and a writable temporary `--dkmstree`. DKMS 3.2.2 built
+both modules against Fedora Asahi 6.19.14 and 7.3.4 development trees.
+These were unsigned compile checks only.
 
 ## Test on this machine
 

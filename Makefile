@@ -9,10 +9,45 @@ KDIR ?= /lib/modules/$(KVER)/build
 DTC ?= dtc
 PYTHON ?= python3
 MODULE_DIR := /lib/modules/$(KVER)/extra/ane
+DKMS_VERSION := $(shell sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' dkms.conf)
+DKMS_SRC := $(DESTDIR)/usr/src/ane-$(DKMS_VERSION)
+DKMS_FILES := Makefile dkms.conf ane.h ane_tm.h ane_submit.h ane_drv.c ane_tm.c \
+              ane_dt.c ane-overlay.dts embed-overlay.py 99-ane.rules
 
 .PHONY: all check-kernel install uninstall clean
 all: check-kernel overlay_blob.h
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+
+.PHONY: test dkms-source dkms-install dkms-remove
+test:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/submit.c -o "$$tmp/submit"; \
+	"$$tmp/submit"
+
+# Never copy local binaries, previous kernel builds, Git metadata or logs.
+dkms-source:
+	test -n "$(DKMS_VERSION)"
+	install -d "$(DESTDIR)/usr/src"
+	mkdir -m 755 "$(DKMS_SRC)"
+	install -m 644 $(DKMS_FILES) "$(DKMS_SRC)/"
+	install -Dm 644 uapi/drm/ane_accel.h "$(DKMS_SRC)/uapi/drm/ane_accel.h"
+
+dkms-install: check-kernel
+	@test -z "$(DESTDIR)" && command -v dkms >/dev/null
+	@if ls "$(MODULE_DIR)"/ane*.ko* >/dev/null 2>&1; then \
+		echo "Manual ANE modules exist for $(KVER); do not mix installation methods." >&2; exit 1; fi
+	$(MAKE) dkms-source
+	dkms add -m ane -v $(DKMS_VERSION)
+	dkms build -m ane -v $(DKMS_VERSION) -k "$(KVER)" --kernelsourcedir "$(KDIR)"
+	dkms install -m ane -v $(DKMS_VERSION) -k "$(KVER)" --kernelsourcedir "$(KDIR)"
+	install -Dm 644 99-ane.rules /etc/udev/rules.d/99-ane.rules
+	udevadm control --reload-rules
+
+dkms-remove:
+	@test -z "$(DESTDIR)" && test -n "$(DKMS_VERSION)"
+	dkms remove -m ane -v $(DKMS_VERSION) --all
+	rm -f $(addprefix $(DKMS_SRC)/,$(DKMS_FILES)) "$(DKMS_SRC)/uapi/drm/ane_accel.h"
+	rmdir "$(DKMS_SRC)/uapi/drm" "$(DKMS_SRC)/uapi" "$(DKMS_SRC)"
 
 check-kernel:
 	@release=$$(cat "$(KDIR)/include/config/kernel.release") || exit 1; \
