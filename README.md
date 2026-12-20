@@ -217,11 +217,33 @@ delta covers the submission window, not idle time. The header reports
 `captured`, `lost` (overwritten) and `head`. Values are raw: no scale, wrap or
 reset inference happens in the driver.
 
+```text
+# captured=1 lost=0 capacity=64 head=1
+sample 0 id 1 ns 1234 mask 0x3ff status 0x8 paired 1
+s0 ANE_NE_NOMINAL_CYCLES 0
+d0 ANE_NE_NOMINAL_CYCLES 1
+...
+```
+
+The pair file prints the two reads for each selected descriptor:
+
+```text
+# mask=0x3ff status=0x8
+a0 ANE_NE_NOMINAL_CYCLES 0
+b0 ANE_NE_NOMINAL_CYCLES 0
+...
+```
+
+Status bit 3 is unverified, bit 2 is a read error, and bits 0–1 are reserved
+for reset and overflow once a status source is identified.
+
 Real MMIO capture is disabled at compile time (`ANE_PERF_MMIO_VERIFIED` in
 `ane_tm.c`) until the offline counter-access review is approved. The counter
 block (config `0x190c000`, descriptors `0x190c080`–`0x190c0c8`) is outside
-the driver's 0x24000-byte engine mapping, and the Linux power path does not
-establish Apple's firmware prerequisites. Host
+the driver's 0x24000-byte engine mapping; the T8103 macOS device tree places
+it at `0x26b90c000` inside the ANE's 32 MiB aperture at `0x26a000000`. The
+Linux power path does not
+establish Apple's clock or firmware prerequisites. Host
 tests drive the ring through mock register ops only. Enabling MMIO requires a
 reviewed code change, not a module parameter.
 

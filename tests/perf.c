@@ -170,6 +170,20 @@ int main(void)
 		struct ane_perf_ring empty = {};
 		assert(!ane_perf_begin(&empty, &fake_ops, &fake, 1, 1));
 	}
+
+	/* A failed end read still closes the sample and records the error. */
+	{
+		struct ane_perf_sample one[1];
+		struct ane_perf_ring ring1 = { .slots = one, .capacity = 1 };
+
+		fake.fail_index = 0;
+		assert(ane_perf_begin(&ring1, &fake_ops, &fake, 20, 0x1));
+		assert(ane_perf_end(&ring1, &fake_ops, &fake, 99));
+		assert(one[0].paired && one[0].ns == 99);
+		assert(one[0].status == ANE_PERF_READ_ERROR);
+		assert(!ane_perf_end(&ring1, &fake_ops, &fake, 100));
+		fake.fail_index = -1;
+	}
 	printf("perf: ok\n");
 	return 0;
 }
