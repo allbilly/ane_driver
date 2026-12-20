@@ -280,7 +280,7 @@ static int ane_perf_show(struct seq_file *s, void *unused)
 		for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
 			if (!(sample->mask & (1u << d)))
 				continue;
-			seq_printf(s, "d%d", d);
+			seq_printf(s, "d%d %s", d, ane_perf_names[d]);
 			for (int i = 0; i < ANE_PERF_INSTANCES; i++)
 				seq_printf(s, " %llx", sample->raw[d][i]);
 			seq_putc(s, '\n');
@@ -346,6 +346,19 @@ static const u32 ane_perf_offsets[ANE_PERF_DESCRIPTORS] = {
 	0x190c038, /* ANE_DMA_READWRITE_BYTES */
 	0x190c040, /* ANE_DMA_READ_BYTES */
 	0x190c048, /* ANE_DPE_ENERGY */
+};
+
+static const char *const ane_perf_names[ANE_PERF_DESCRIPTORS] = {
+	"ANE_NE_NOMINAL_CYCLES",
+	"ANE_NE_THROTTLE_CYCLES",
+	"ANE_NE_COMPUTE_CYCLES",
+	"ANE_NE_INPUT_STALL_CYCLE",
+	"ANE_NE_OUTPUT_STALL_CYCLES",
+	"ANE_NE_KERNEL_STALL_CYCLES",
+	"ANE_L2_THROTTLE_CYCLES",
+	"ANE_DMA_READWRITE_BYTES",
+	"ANE_DMA_READ_BYTES",
+	"ANE_DPE_ENERGY",
 };
 
 /* Keep MMIO disabled until the offline counter-access review is approved
