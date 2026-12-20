@@ -4,10 +4,23 @@
 #ifndef __ANE_H__
 #define __ANE_H__
 
+#include <linux/atomic.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
+
 #include <drm/drm_device.h>
 #include <drm/drm_mm.h>
 
 #include "uapi/drm/ane_accel.h"
+
+#define ANE_DART_SCRATCH_MAX 64
+
+struct ane_dart_scratch {
+	u64 iova;
+	struct page *page;
+	struct drm_mm_node *node;
+	struct drm_mm_node *host;
+};
 
 struct ane_device {
 	struct drm_device drm;
@@ -26,6 +39,18 @@ struct ane_device {
 	struct drm_mm mm;
 	struct iommu_domain *domain;
 	unsigned long shift;
+	u64 iova_span;
+
+	struct ane_dart_scratch scratch[ANE_DART_SCRATCH_MAX];
+	int scratch_pages;
+
+	struct list_head bo_list;
+	struct list_head mapped_list;
+	struct list_head preserved_list;
+	u64 job_seq;
+
+	atomic_t wedged;
+	bool removed;
 
 	int irq;
 	int dart_irq;

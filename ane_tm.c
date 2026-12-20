@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* Copyright 2022 Eileen Yoon <eyn@gmx.com> */
+/* Copyright 2022 Eileen Yoon <eyn@gmx.com>
+ * Latch-first DART fault polling, two-line completion matching and
+ * fail-closed wedge protection ported from omacom/linux-aurora
+ * aurora-7.3.0-6 drivers/accel/ane/ane_tm.c.
+ */
 
 #include <linux/iopoll.h>
 #include <linux/device.h>
 #include <linux/ktime.h>
+#include <linux/module.h>
 #include <linux/moduleparam.h>
+#include "ane_dart.h"
 #include "ane_tm.h"
 
 static bool profile_submit;
@@ -64,11 +70,11 @@ static const int TQ_PRTY_TABLE[ANE_TQ_COUNT] = { 0x1, 0x2, 0x3,	 0x4,
 #define TM_PUSH			  0x8
 #define TM_TQ_EN		  0xc
 
-#define TM_IRQ_EVTC(line)	  (0x14 + (line * 0x14))
-#define TM_IRQ_INFO(line)	  (0x18 + (line * 0x14))
-#define TM_IRQ_UNK1(line)	  (0x1c + (line * 0x14))
-#define TM_IRQ_TMST(line)	  (0x20 + (line * 0x14))
-#define TM_IRQ_UNK2(line)	  (0x24 + (line * 0x14))
+#define TM_IRQ_EVTC(line)	  (0x14 + ((line) * 0x14))
+#define TM_IRQ_INFO(line)	  (0x18 + ((line) * 0x14))
+#define TM_IRQ_UNK1(line)	  (0x1c + ((line) * 0x14))
+#define TM_IRQ_TMST(line)	  (0x20 + ((line) * 0x14))
+#define TM_IRQ_UNK2(line)	  (0x24 + ((line) * 0x14))
 
 #define TM_COMMITTED		  0x44
 #define TM_STATUS		  0x54
@@ -79,36 +85,35 @@ static const int TQ_PRTY_TABLE[ANE_TQ_COUNT] = { 0x1, 0x2, 0x3,	 0x4,
 #define TM_IRQ_ACK		  0x6c
 #define TM_IRQ_EN2		  0x70
 
-#define TQ_STATUS(qid)		  (0x000 + (qid * 0x148))
-#define TQ_PRTY(qid)		  (0x010 + (qid * 0x148))
-#define TQ_VACANT(qid)		  (0x014 + (qid * 0x148))
-#define TQ_INFO(qid)		  (0x01c + (qid * 0x148))
+#define TQ_STATUS(qid)		  (0x000 + ((qid) * 0x148))
+#define TQ_PRTY(qid)		  (0x010 + ((qid) * 0x148))
+#define TQ_VACANT(qid)		  (0x014 + ((qid) * 0x148))
+#define TQ_INFO(qid)		  (0x01c + ((qid) * 0x148))
 
-#define TQ_BAR1(qid, bdx)	  (0x020 + (qid * 0x148) + (bdx * 0x4))
-#define TQ_NID1(qid)		  (0x0a0 + (qid * 0x148))
-#define TQ_SIZE2(qid)		  (0x0a4 + (qid * 0x148))
-#define TQ_ADDR2(qid)		  (0x0a8 + (qid * 0x148))
+#define TQ_BAR1(qid, bdx)	  (0x020 + ((qid) * 0x148) + ((bdx) * 0x4))
+#define TQ_NID1(qid)		  (0x0a0 + ((qid) * 0x148))
+#define TQ_SIZE2(qid)		  (0x0a4 + ((qid) * 0x148))
+#define TQ_ADDR2(qid)		  (0x0a8 + ((qid) * 0x148))
 
-#define TQ_BAR2(qid, bdx)	  (0x0ac + (qid * 0x148) + (bdx * 0x4))
-#define TQ_NID2(qid)		  (0x12c + (qid * 0x148))
-#define TQ_SIZE1(qid)		  (0x130 + (qid * 0x148))
-#define TQ_ADDR1(qid)		  (0x134 + (qid * 0x148))
+#define TQ_BAR2(qid, bdx)	  (0x0ac + ((qid) * 0x148) + ((bdx) * 0x4))
+#define TQ_NID2(qid)		  (0x12c + ((qid) * 0x148))
+#define TQ_SIZE1(qid)		  (0x130 + ((qid) * 0x148))
+#define TQ_ADDR1(qid)		  (0x134 + ((qid) * 0x148))
 
 #define TM_IS_IDLE		  0x1
-#define TM_IS_FINE		  0x22222222
+#define ANE_TM_EVENTS_MAX	  0x1000
 
-#define tm_read32(ane, off)	  (readl(ane->engine + ANE_TM_BASE + off))
-#define tq_read32(ane, off)	  (readl(ane->engine + ANE_TQ_BASE + off))
-#define tm_write32(ane, off, val) (writel(val, ane->engine + ANE_TM_BASE + off))
-#define tq_write32(ane, off, val) (writel(val, ane->engine + ANE_TQ_BASE + off))
+#define tm_read32(ane, off)	  (readl((ane)->engine + ANE_TM_BASE + (off)))
+#define tq_read32(ane, off)	  (readl((ane)->engine + ANE_TQ_BASE + (off)))
+#define tm_write32(ane, off, val) (writel(val, (ane)->engine + ANE_TM_BASE + (off)))
+#define tq_write32(ane, off, val) (writel(val, (ane)->engine + ANE_TQ_BASE + (off)))
 
 void ane_tm_enable(struct ane_device *ane)
 {
 	tm_write32(ane, TM_TQ_EN, tm_read32(ane, TM_TQ_EN) | 0x1000);
 
-	for (int qid = 0; qid < ANE_TQ_COUNT; qid++) {
+	for (int qid = 0; qid < ANE_TQ_COUNT; qid++)
 		tq_write32(ane, TQ_PRTY(qid), TQ_PRTY_TABLE[qid]);
-	}
 
 	tm_write32(ane, TM_IRQ_EN1, 0x4000000);
 	tm_write32(ane, TM_IRQ_EN2, 0x6);
@@ -132,9 +137,8 @@ int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req)
 
 	tq_write32(ane, TQ_STATUS(qid), 0x1);
 
-	for (int bdx = 0; bdx < ANE_TILE_COUNT; bdx++) {
+	for (int bdx = 0; bdx < ANE_TILE_COUNT; bdx++)
 		tq_write32(ane, TQ_BAR1(qid, bdx), req->bar[bdx]);
-	}
 
 	tq_write32(ane, TQ_SIZE1(qid), ((req->td_size >> 2) - 1) << 0x10);
 	tq_write32(ane, TQ_ADDR1(qid), req->btsp_iova);
@@ -148,75 +152,160 @@ int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req)
 static void ane_tm_push_tq(struct ane_device *ane, struct ane_request *req)
 {
 	int qid = req->qid;
+
 	tm_write32(ane, TM_ADDR, tq_read32(ane, TQ_ADDR1(qid)));
 	tm_write32(ane, TM_INFO, tq_read32(ane, TQ_SIZE1(qid)) | req->td_count);
-	tm_write32(ane, TM_PUSH, TQ_PRTY_TABLE[qid] | (qid & 7) << 8); // magic
+	tm_write32(ane, TM_PUSH, TQ_PRTY_TABLE[qid] | (qid & 7) << 8);
 }
 
-static int ane_tm_get_status(struct ane_device *ane, unsigned int sleep_us)
+static int ane_tm_collect_events(struct ane_device *ane,
+				 struct ane_request *req, u32 *finished,
+				 u32 *counts, u32 *last_info)
 {
-	int err;
-	u32 status;
+	for (unsigned int line = 0; line < 2; line++) {
+		u32 count = tm_read32(ane, TM_IRQ_EVTC(line));
 
-	err = readl_poll_timeout(ane->engine + ANE_TM_BASE + TM_STATUS, status,
-				 (status & TM_IS_IDLE), sleep_us, 1000000);
-	if (err)
-		dev_err(ane->dev, "tm execution failed w/ %d\n", err);
+		if (count > ANE_TM_EVENTS_MAX)
+			return -EIO;
+		for (u32 n = 0; n < count; n++) {
+			u32 info = tm_read32(ane, TM_IRQ_INFO(line));
 
-	return err;
-}
-
-static void ane_tm_handle_irq(struct ane_device *ane, u32 *counts)
-{
-	int line;
-	u32 n;
-
-	line = 0;
-	for (n = 0; n < tm_read32(ane, TM_IRQ_EVTC(line)); n++) {
-		tm_read32(ane, TM_IRQ_INFO(line));
-		tm_read32(ane, TM_IRQ_UNK1(line));
-		tm_read32(ane, TM_IRQ_TMST(line));
-		tm_read32(ane, TM_IRQ_UNK2(line));
+			tm_read32(ane, TM_IRQ_UNK1(line));
+			tm_read32(ane, TM_IRQ_TMST(line));
+			tm_read32(ane, TM_IRQ_UNK2(line));
+			if (counts)
+				counts[line]++;
+			if (last_info)
+				last_info[line] = info;
+			if (req && info == (0x05000000 | (req->nid << 16) |
+					    (req->td_count - 1)))
+				*finished |= BIT(line);
+		}
 	}
-	if (counts)
-		counts[line] = n;
-
 	tm_write32(ane, TM_IRQ_ACK, tm_read32(ane, TM_IRQ_ACK) | 2);
+	return *finished == 3 && (tm_read32(ane, TM_STATUS) & TM_IS_IDLE);
+}
 
-	line = 1;
-	for (n = 0; n < tm_read32(ane, TM_IRQ_EVTC(line)); n++) {
-		tm_read32(ane, TM_IRQ_INFO(line));
-		tm_read32(ane, TM_IRQ_UNK1(line));
-		tm_read32(ane, TM_IRQ_TMST(line));
-		tm_read32(ane, TM_IRQ_UNK2(line));
+static int ane_tm_poll_step(struct ane_device *ane, struct ane_request *req,
+			    u32 *finished, u32 *counts, u32 *last_info)
+{
+	if (ane_dart_faulted(ane, NULL, NULL, NULL))
+		return -EIO;
+	return ane_tm_collect_events(ane, req, finished, counts, last_info);
+}
+
+static void ane_tm_wedge(struct ane_device *ane, struct ane_request *req,
+			 int err, u32 finished, const u32 *last_info)
+{
+	if (atomic_xchg(&ane->wedged, 1) == 0) {
+		__module_get(THIS_MODULE);
+		dev_err(ane->dev,
+			"tm wedged: err=%d finish=0x%x last_info=[0x%x,0x%x] (q%d nid=0x%x tasks=%u); mappings retained until reboot\n",
+			err, finished, last_info[0], last_info[1],
+			req->qid, req->nid, req->td_count);
 	}
-	if (counts)
-		counts[line] = n;
 }
 
 int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 {
-	int err;
+	u32 finished = 0;
 	u32 counts[2] = {};
+	u32 last_info[2] = {};
+	u32 fault_status = 0;
+	u64 fault_iova = 0;
+	int fault_bank = -1;
+	bool faulted = false;
 	unsigned int sleep_us = READ_ONCE(poll_sleep_us);
 	u64 start = 0, pushed = 0, idle = 0, drained = 0, released;
+	ktime_t deadline = ktime_add_ms(ktime_get(), 1000);
+	int err, status;
+
+	lockdep_assert_held(&ane->engine_lock);
+
+	if (ane_dart_faulted(ane, &fault_iova, &fault_status, &fault_bank)) {
+		dev_err(ane->dev,
+			"pre-launch DART fault latched on bank %d status=%#x iova=%#llx\n",
+			fault_bank, fault_status, fault_iova);
+		err = -EIO;
+		ane_tm_wedge(ane, req, err, finished, last_info);
+		return err;
+	}
+
+	err = ane_tm_collect_events(ane, NULL, &finished, NULL, NULL);
+	if (err < 0) {
+		ane_tm_wedge(ane, req, err, finished, last_info);
+		return err;
+	}
 
 	if (req->profile_submit)
 		start = ktime_get_ns();
 
+	wmb();
 	ane_tm_push_tq(ane, req);
 	if (req->profile_submit)
 		pushed = ktime_get_ns();
 
-	err = ane_tm_get_status(ane, sleep_us);
+	for (;;) {
+		if (ktime_compare(ktime_get(), deadline) >= 0) {
+			err = -ETIMEDOUT;
+			break;
+		}
+		err = read_poll_timeout(ane_tm_poll_step, status,
+					status != 0 || ktime_compare(ktime_get(), deadline) >= 0,
+					sleep_us, 1000000, false,
+					ane, req, &finished, counts, last_info);
+		if (!err && status < 0)
+			err = status;
+		if (!err && !status)
+			err = -ETIMEDOUT;
+		if (ane_dart_faulted(ane, &fault_iova, &fault_status, &fault_bank)) {
+			faulted = true;
+			err = ane_dart_drain_fault(ane, fault_iova);
+			if (err)
+				break;
+			continue;
+		}
+		break;
+	}
+
 	if (req->profile_submit)
 		idle = ktime_get_ns();
 
-	ane_tm_handle_irq(ane, req->profile_submit ? counts : NULL);
+	if (faulted) {
+		if (err || ane_dart_faulted(ane, NULL, NULL, NULL)) {
+			err = err ?: -EIO;
+			ane_tm_wedge(ane, req, err, finished, last_info);
+			return err;
+		}
+		status = tq_read32(ane, TQ_NID1(req->qid));
+		tq_write32(ane, TQ_NID1(req->qid), status & ~1U);
+		rmb();
+		tq_write32(ane, TQ_STATUS(req->qid), 0x0);
+		ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
+		dev_err(ane->dev,
+			"DART fault contained: bank=%d status=%#x iova=%#llx scratch=%d\n",
+			fault_bank, fault_status, fault_iova, ane->scratch_pages);
+		ane->scratch_pages = 0;
+		return -EIO;
+	}
+
+	if (err) {
+		ane_tm_wedge(ane, req, err, finished, last_info);
+		return err;
+	}
+
+	status = tq_read32(ane, TQ_NID1(req->qid));
+	if (((status >> 8) & 0xff) != req->nid) {
+		err = -EIO;
+		ane_tm_wedge(ane, req, err, finished, last_info);
+		return err;
+	}
+	tq_write32(ane, TQ_NID1(req->qid), status & ~1U);
+	rmb();
 	if (req->profile_submit)
 		drained = ktime_get_ns();
-
 	tq_write32(ane, TQ_STATUS(req->qid), 0x0);
+
 	if (req->profile_submit) {
 		released = ktime_get_ns();
 		mutex_lock(&profile_lock);
@@ -224,9 +313,9 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 			  "tasks=%u poll_sleep_us=%u enqueue_ns=%llu push_ns=%llu wait_ns=%llu irq_ns=%llu release_ns=%llu irq0=%u irq1=%u result=%d\n",
 			  req->td_count, sleep_us, req->enqueue_ns, pushed - start,
 			  idle - pushed, drained - idle, released - drained,
-			  counts[0], counts[1], err);
+			  counts[0], counts[1], 0);
 		mutex_unlock(&profile_lock);
 	}
 
-	return err;
+	return 0;
 }

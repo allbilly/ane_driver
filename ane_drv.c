@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* Copyright 2022 Eileen Yoon <eyn@gmx.com> */
+/* Copyright 2022 Eileen Yoon <eyn@gmx.com>
+ * Per-job DART confinement and wedge preservation ported from
+ * omacom/linux-aurora aurora-7.3.0-6 drivers/accel/ane/ane_drv.c.
+ */
 
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
@@ -8,6 +11,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/scatterlist.h>
+#include <linux/slab.h>
 
 #include <drm/drm_accel.h>
 #include <drm/drm_drv.h>
@@ -15,19 +20,31 @@
 #include <drm/drm_ioctl.h>
 
 #include "ane.h"
+#include "ane_dart.h"
 #include "ane_tm.h"
 #include "ane_submit.h"
 
 #define CMD_BUF_BDX 0
 #define KRN_BUF_BDX 1
-#define ANE_DART_ERROR 0x40
 
 struct ane_bo {
 	struct drm_gem_object base;
+	struct list_head node;
+	struct list_head mapped_node;
 	struct drm_mm_node *mm;
 	u32 npages;
 	struct page **pages;
 	dma_addr_t iova;
+	u64 job_seq;
+	bool mapped;
+};
+
+struct ane_preserved {
+	struct list_head list;
+	struct drm_mm_node *mm;
+	struct page **pages;
+	u32 npages;
+	bool mapped;
 };
 
 #define to_bo(gem) (container_of(gem, struct ane_bo, base))
@@ -35,29 +52,76 @@ struct ane_bo {
 static struct ane_bo *bo_lookup(struct drm_file *file, u32 handle)
 {
 	struct drm_gem_object *gem = drm_gem_object_lookup(file, handle);
+
 	if (!gem)
 		return NULL;
 	return to_bo(gem);
 }
 
-static void ane_iommu_invalidate_tlb(struct ane_device *ane)
+static size_t ane_bo_iova_size(u32 npages, unsigned long shift)
 {
-	mutex_lock(&ane->iommu_lock);
-
-	iommu_flush_iotlb_all(ane->domain);
-
-	writel(0x1, ane->dart1 + ane->hw->dart.select);
-	writel(ane->hw->dart.invalidate, ane->dart1 + ane->hw->dart.command);
-	writel(0x1, ane->dart2 + ane->hw->dart.select);
-	writel(ane->hw->dart.invalidate, ane->dart2 + ane->hw->dart.command);
-
-	mutex_unlock(&ane->iommu_lock);
+	return (size_t)npages << shift;
 }
 
-static int ane_iommu_map_pages(struct ane_device *ane, struct ane_bo *bo)
+static unsigned long ane_iommu_clear_range(struct ane_device *ane,
+					   u64 start, u64 end)
+{
+	size_t page_size = 1UL << ane->shift;
+	unsigned long cleared = 0;
+
+	lockdep_assert_held(&ane->iommu_lock);
+	for (u64 iova = start; iova < end; iova += page_size) {
+		if (iommu_unmap(ane->domain, iova, page_size) == page_size)
+			cleared++;
+	}
+	return cleared;
+}
+
+static int ane_iommu_map_batch(struct ane_device *ane, struct ane_bo *bo,
+			       int prot)
+{
+	size_t size = ane_bo_iova_size(bo->npages, ane->shift);
+	struct sg_table sgt;
+	unsigned long strays;
+	ssize_t mapped;
+	int err;
+
+	lockdep_assert_held(&ane->iommu_lock);
+	err = sg_alloc_table_from_pages(&sgt, bo->pages, bo->npages, 0, size,
+					GFP_KERNEL);
+	if (err)
+		return err;
+
+	mapped = iommu_map_sgtable(ane->domain, bo->iova, &sgt, prot);
+	if (mapped == -EEXIST) {
+		strays = ane_iommu_clear_range(ane, bo->iova, bo->iova + size);
+		if (strays) {
+			dev_warn(ane->dev,
+				 "cleared %lu stray DART PTE(s) in %#llx+%#zx\n",
+				 strays, bo->iova, size);
+			mapped = iommu_map_sgtable(ane->domain, bo->iova, &sgt,
+						   prot);
+		}
+	}
+	sg_free_table(&sgt);
+
+	if (mapped >= 0 && (size_t)mapped != size) {
+		ane_iommu_clear_range(ane, bo->iova, bo->iova + size);
+		mapped = -EIO;
+	}
+	if (mapped < 0) {
+		dev_err(ane->dev, "iommu_map_sgtable failed at %#llx+%#zx: %zd\n",
+			bo->iova, size, mapped);
+		return mapped;
+	}
+	return 0;
+}
+
+static int ane_iommu_reserve(struct ane_device *ane, struct ane_bo *bo)
 {
 	int err;
 
+	lockdep_assert_held(&ane->engine_lock);
 	if (bo->mm)
 		return -EBUSY;
 
@@ -66,66 +130,182 @@ static int ane_iommu_map_pages(struct ane_device *ane, struct ane_bo *bo)
 		return -ENOMEM;
 
 	mutex_lock(&ane->iommu_lock);
-
-	/* reserve area from ANE address space */
 	err = drm_mm_insert_node_generic(&ane->mm, bo->mm,
-					 bo->npages << ane->shift,
-					 1UL << ane->shift, 0, 0);
+					 ane_bo_iova_size(bo->npages, ane->shift),
+					 1UL << ane->shift, ANE_MM_BO_UNMAPPED,
+					 0);
+	mutex_unlock(&ane->iommu_lock);
 	if (err < 0) {
 		dev_err(ane->dev, "out of ANE space: %d\n", err);
-		goto unlock;
+		kfree(bo->mm);
+		bo->mm = NULL;
+		return err;
 	}
 
 	bo->iova = bo->mm->start;
-
-	/* map into ANE address space */
-	for (u32 i = 0; i < bo->npages; i++) {
-		dma_addr_t iova = bo->iova + (i << ane->shift);
-		err = iommu_map(ane->domain, iova, page_to_phys(bo->pages[i]),
-				1UL << ane->shift, IOMMU_READ | IOMMU_WRITE,
-				GFP_KERNEL);
-		if (err < 0) {
-			dev_err(ane->dev, "iommu_map failed at 0x%llx", iova);
-			while (i-- > 0) {
-				iommu_unmap(ane->domain,
-					    bo->iova + (i << ane->shift),
-					    1UL << ane->shift);
-			}
-			goto remove;
-		}
-	}
-
-	mutex_unlock(&ane->iommu_lock);
-
 	return 0;
+}
 
-remove:
-	drm_mm_remove_node(bo->mm);
-unlock:
+static int ane_bo_dart_map(struct ane_device *ane, struct ane_bo *bo)
+{
+	int err;
+
+	lockdep_assert_held(&ane->engine_lock);
+	if (bo->mapped)
+		return 0;
+	if (!bo->mm)
+		return -EINVAL;
+	if (WARN_ON_ONCE(ane_dart_scratch_in(ane, bo->mm)))
+		return -EBUSY;
+
+	mutex_lock(&ane->iommu_lock);
+	err = ane_iommu_map_batch(ane, bo, IOMMU_READ | IOMMU_WRITE);
+	if (!err) {
+		bo->mm->color = ANE_MM_BO_MAPPED;
+		ane_dart_invalidate_all_locked(ane);
+	}
 	mutex_unlock(&ane->iommu_lock);
-	kfree(bo->mm);
-	bo->mm = NULL;
-	return err;
+	if (err < 0)
+		return err;
+
+	bo->mapped = true;
+	list_add_tail(&bo->mapped_node, &ane->mapped_list);
+	return 0;
+}
+
+static void ane_bo_dart_unmap(struct ane_device *ane, struct ane_bo *bo)
+{
+	size_t size = ane_bo_iova_size(bo->npages, ane->shift);
+	size_t unmapped;
+
+	lockdep_assert_held(&ane->engine_lock);
+	if (!bo->mapped)
+		return;
+
+	mutex_lock(&ane->iommu_lock);
+	unmapped = iommu_unmap(ane->domain, bo->iova, size);
+	if (unmapped != size) {
+		dev_err(ane->dev, "unmap short at %#llx+%#zx: %zu\n",
+			bo->iova, size, unmapped);
+		ane_iommu_clear_range(ane, bo->iova, bo->iova + size);
+	}
+	bo->mm->color = ANE_MM_BO_UNMAPPED;
+	ane_dart_invalidate_all_locked(ane);
+	mutex_unlock(&ane->iommu_lock);
+
+	list_del_init(&bo->mapped_node);
+	bo->mapped = false;
 }
 
 static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 {
-	if (!bo->mm)
+	struct drm_mm_node *mm = bo->mm;
+
+	lockdep_assert_held(&ane->engine_lock);
+	if (!mm)
 		return;
 
+	list_del_init(&bo->node);
+	ane_bo_dart_unmap(ane, bo);
+	WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
+
 	mutex_lock(&ane->iommu_lock);
-	for (u32 i = 0; i < bo->npages; i++) {
-		dma_addr_t iova = bo->iova + (i << ane->shift);
-		iommu_unmap(ane->domain, iova, 1UL << ane->shift);
-	}
-	drm_mm_remove_node(bo->mm);
+	drm_mm_remove_node(mm);
+	bo->mm = NULL;
+	bo->iova = 0;
 	mutex_unlock(&ane->iommu_lock);
 
-	kfree(bo->mm);
-	bo->mm = NULL;
+	kfree(mm);
+}
 
-	/* Conservatively invalidate after every unmap batch */
-	ane_iommu_invalidate_tlb(ane);
+static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
+			    int count)
+{
+	struct ane_bo *bo, *tmp;
+	u64 seq;
+	int err;
+
+	lockdep_assert_held(&ane->engine_lock);
+	seq = ++ane->job_seq;
+	for (int i = 0; i < count; i++)
+		job[i]->job_seq = seq;
+
+	list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
+		if (bo->job_seq != seq)
+			ane_bo_dart_unmap(ane, bo);
+
+	for (int i = 0; i < count; i++) {
+		err = ane_bo_dart_map(ane, job[i]);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+static void ane_preserve_bo(struct ane_device *ane, struct ane_bo *bo)
+{
+	struct ane_preserved *p;
+
+	lockdep_assert_held(&ane->engine_lock);
+	mutex_lock(&ane->iommu_lock);
+	bo->mm->color = ANE_MM_PRESERVED;
+	mutex_unlock(&ane->iommu_lock);
+
+	p = kzalloc(sizeof(*p), GFP_KERNEL);
+	if (!p) {
+		dev_err(ane->dev, "wedged: preserve registry full, leaking\n");
+		bo->mm = NULL;
+		bo->pages = NULL;
+		return;
+	}
+	p->mm = bo->mm;
+	p->pages = bo->pages;
+	p->npages = bo->npages;
+	p->mapped = bo->mapped;
+	list_add_tail(&p->list, &ane->preserved_list);
+	bo->mm = NULL;
+	bo->pages = NULL;
+}
+
+static void ane_reclaim_preserved(struct ane_device *ane)
+{
+	struct ane_preserved *p, *tmp;
+	unsigned long count = 0;
+
+	lockdep_assert_held(&ane->engine_lock);
+	ane_dart_release_scratch(ane, ane->scratch, ane->scratch_pages);
+	ane->scratch_pages = 0;
+
+	list_for_each_entry_safe(p, tmp, &ane->preserved_list, list) {
+		u64 iova = p->mm->start;
+
+		mutex_lock(&ane->iommu_lock);
+		for (u32 i = 0; p->mapped && i < p->npages; i++) {
+			size_t unmapped;
+
+			unmapped = iommu_unmap(ane->domain,
+					       iova + ((u64)i << ane->shift),
+					       1UL << ane->shift);
+			if (unmapped != 1UL << ane->shift)
+				dev_err(ane->dev,
+					"preserved unmap short at %#llx: %zu\n",
+					iova + ((u64)i << ane->shift),
+					unmapped);
+		}
+		drm_mm_remove_node(p->mm);
+		mutex_unlock(&ane->iommu_lock);
+
+		kfree(p->mm);
+		for (u32 i = 0; i < p->npages; i++)
+			put_page(p->pages[i]);
+		kfree(p->pages);
+		list_del(&p->list);
+		kfree(p);
+		count++;
+	}
+	if (count)
+		dev_info(ane->dev, "reclaimed %lu wedge-preserved mapping(s)\n",
+			 count);
 }
 
 static void ane_gem_object_free(struct drm_gem_object *gem)
@@ -133,9 +313,25 @@ static void ane_gem_object_free(struct drm_gem_object *gem)
 	struct ane_device *ane = gem->dev->dev_private;
 	struct ane_bo *bo = to_bo(gem);
 
-	ane_iommu_unmap_pages(ane, bo);
-	if (bo->pages)
+	mutex_lock(&ane->engine_lock);
+	if (bo->mm) {
+		if ((atomic_read(&ane->wedged) && bo->mapped) ||
+		    ane_dart_scratch_in(ane, bo->mm)) {
+			dev_err(ane->dev, "wedged: preserving bo mapping\n");
+			list_del_init(&bo->node);
+			list_del_init(&bo->mapped_node);
+			ane_preserve_bo(ane, bo);
+			bo->mapped = false;
+		} else {
+			ane_iommu_unmap_pages(ane, bo);
+		}
+	}
+	mutex_unlock(&ane->engine_lock);
+
+	if (bo->pages) {
 		drm_gem_put_pages(gem, bo->pages, true, true);
+		bo->pages = NULL;
+	}
 	drm_gem_object_release(gem);
 	kfree(bo);
 }
@@ -177,18 +373,24 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 	struct drm_ane_bo_init *args = data;
 	struct drm_gem_object *gem;
 	struct ane_bo *bo;
+	u64 rounded;
 	int err;
 
-	if (args->pad)
+	if (args->pad || !args->size)
+		return -EINVAL;
+	rounded = round_up(args->size, PAGE_SIZE);
+	if (rounded < args->size || rounded > ane->iova_span)
 		return -EINVAL;
 
-	bo = kzalloc(sizeof(struct ane_bo), GFP_KERNEL);
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
 	if (!bo)
 		return -ENOMEM;
+	INIT_LIST_HEAD(&bo->node);
+	INIT_LIST_HEAD(&bo->mapped_node);
 
 	gem = &bo->base;
 	gem->funcs = &ane_gem_object_funcs;
-	err = drm_gem_object_init(drm, gem, round_up(args->size, PAGE_SIZE));
+	err = drm_gem_object_init(drm, gem, rounded);
 	if (err < 0)
 		goto free;
 
@@ -206,11 +408,27 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 		goto put_object;
 	}
 
-	err = ane_iommu_map_pages(ane, bo);
+	mutex_lock(&ane->engine_lock);
+	if (ane->removed || atomic_read(&ane->wedged)) {
+		if (atomic_read(&ane->wedged))
+			dev_err_ratelimited(ane->dev,
+					    "wedged: refusing bo init\n");
+		err = -ENODEV;
+		goto unlock_put;
+	}
+
+	err = ane_iommu_reserve(ane, bo);
 	if (err < 0)
-		goto put_object;
+		goto unlock_put;
+	list_add_tail(&bo->node, &ane->bo_list);
 
 	err = drm_gem_handle_create(file, gem, &args->handle);
+	mutex_unlock(&ane->engine_lock);
+	drm_gem_object_put(gem);
+	return err;
+
+unlock_put:
+	mutex_unlock(&ane->engine_lock);
 put_object:
 	drm_gem_object_put(gem);
 	return err;
@@ -222,18 +440,29 @@ free:
 static int ane_bo_free(struct drm_device *drm, void *data,
 		       struct drm_file *file)
 {
+	struct ane_device *ane = drm->dev_private;
 	struct drm_ane_bo_free *args = data;
 	struct ane_bo *bo;
-	int err;
 
 	if (args->pad)
 		return -EINVAL;
+
+	mutex_lock(&ane->engine_lock);
+	if (ane->removed || atomic_read(&ane->wedged)) {
+		if (atomic_read(&ane->wedged))
+			dev_err_ratelimited(ane->dev,
+					    "wedged: refusing bo free\n");
+		mutex_unlock(&ane->engine_lock);
+		return -ENODEV;
+	}
 	bo = bo_lookup(file, args->handle);
+	mutex_unlock(&ane->engine_lock);
 	if (!bo)
 		return -EINVAL;
-	err = drm_gem_handle_delete(file, args->handle);
+
+	drm_gem_handle_delete(file, args->handle);
 	drm_gem_object_put(&bo->base);
-	return err;
+	return 0;
 }
 
 static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
@@ -243,15 +472,24 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	struct ane_bo *bo;
 	struct ane_bo *buffers[ANE_TILE_COUNT] = {};
 	struct ane_bo *btsp = NULL;
+	struct ane_bo *job[ANE_TILE_COUNT + 1];
+	struct ane_request req;
+	int njob = 0;
 	int err = -EINVAL;
 
-	struct ane_request req;
 	memset(&req, 0, sizeof(req));
 
-	if (args->pad || !args->tsk_size || !args->td_count || !args->td_size ||
+	if (args->pad || !args->tsk_size || !args->td_count ||
+	    args->td_count > 0xffff || args->td_size < 4 ||
+	    args->td_size > 0x40000 || (args->td_size & 3) ||
 	    !args->handles[CMD_BUF_BDX] || args->handles[KRN_BUF_BDX] ||
 	    !args->btsp_handle) {
 		return -EINVAL;
+	}
+
+	if (atomic_read(&ane->wedged)) {
+		dev_err_ratelimited(ane->dev, "wedged: refusing submit\n");
+		return -ECANCELED;
 	}
 
 	req.qid = 4;
@@ -284,15 +522,34 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	req.bar[KRN_BUF_BDX] =
 		req.bar[CMD_BUF_BDX] + round_up(args->tsk_size, ANE_CMD_GRAN);
 
+	for (int bdx = 0; bdx < ANE_TILE_COUNT; bdx++)
+		if (buffers[bdx])
+			job[njob++] = buffers[bdx];
+	job[njob++] = btsp;
+
 	mutex_lock(&ane->engine_lock);
+	if (ane->removed) {
+		err = -ENODEV;
+		goto unlock;
+	}
+	if (atomic_read(&ane->wedged)) {
+		dev_err_ratelimited(ane->dev, "wedged: refusing submit\n");
+		err = -ECANCELED;
+		goto unlock;
+	}
+
+	err = ane_dart_confine(ane, job, njob);
+	if (err) {
+		dev_err_ratelimited(ane->dev, "job buffers not mapped: %d\n",
+				    err);
+		goto unlock;
+	}
 
 	err = ane_tm_enqueue(ane, &req);
 	if (err < 0)
 		goto unlock;
 
 	err = ane_tm_execute(ane, &req);
-	if (err < 0)
-		goto unlock;
 
 unlock:
 	mutex_unlock(&ane->engine_lock);
@@ -316,7 +573,6 @@ static int ane_drm_open(struct drm_device *drm, struct drm_file *file)
 	struct ane_device *ane = drm->dev_private;
 	int err;
 
-	/* need to bring up power immediately if opening device */
 	err = pm_runtime_resume_and_get(ane->dev);
 	if (err < 0)
 		return err;
@@ -330,6 +586,7 @@ static int ane_drm_open(struct drm_device *drm, struct drm_file *file)
 static void ane_drm_postclose(struct drm_device *drm, struct drm_file *file)
 {
 	struct ane_device *ane = drm->dev_private;
+
 	if (pm_runtime_resume_and_get(ane->dev) < 0)
 		return;
 
@@ -367,18 +624,10 @@ static int ane_drm_mmap(struct file *file, struct vm_area_struct *vma)
 	if (err < 0)
 		return err;
 
-	/*
-	 * Set vm_pgoff (used as a fake buffer offset by DRM) to 0 and map the
-	 * whole buffer from the start.
-	 */
 	vma->vm_pgoff = 0;
 	gem = vma->vm_private_data;
 	bo = to_bo(gem);
 
-	/*
-	 * We allocated a struct page table for rk_obj, so clear
-	 * VM_PFNMAP flag that was set by drm_gem_mmap_obj()/drm_gem_mmap().
-	 */
 	vm_flags_mod(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP, VM_PFNMAP);
 
 	vma->vm_page_prot =
@@ -417,8 +666,8 @@ static const struct drm_driver ane_drm_driver = {
 static int ane_iommu_domain_init(struct ane_device *ane)
 {
 	dma_addr_t min_iova, max_iova;
-
 	struct iommu_domain *domain = iommu_get_domain_for_dev(ane->dev);
+
 	if (!domain)
 		return -EPROBE_DEFER;
 
@@ -426,14 +675,10 @@ static int ane_iommu_domain_init(struct ane_device *ane)
 	ane->shift = __ffs(ane->domain->pgsize_bitmap);
 
 	min_iova = ane->hw->dart.vm_base;
-
-	/*
-	 * DMA doesn't work for iovas greater than vm_size, prolly a prefetch
-	 * distance constraint. Use a page before to not reach the real limit.
-	 */
 	max_iova = min_iova + ane->hw->dart.vm_size - (1UL << ane->shift);
+	ane->iova_span = max_iova - min_iova;
 
-	drm_mm_init(&ane->mm, min_iova, max_iova - min_iova);
+	drm_mm_init(&ane->mm, min_iova, ane->iova_span);
 
 	return 0;
 }
@@ -463,8 +708,6 @@ static void ane_detach_genpd(struct ane_device *ane)
 		if (!IS_ERR_OR_NULL(ane->pd_dev[i]))
 			dev_pm_domain_detach(ane->pd_dev[i], true);
 	}
-
-	return;
 }
 
 static int ane_attach_genpd(struct ane_device *ane)
@@ -512,12 +755,6 @@ static int ane_mask_dart_irq_once(struct ane_device *ane)
 	struct property *prop;
 	int err;
 
-	/* The existing KMD polls completion and masks the composite fault IRQ,
-	 * which the stock DART handler cannot service for all three banks.
-	 * The topology persists until reboot, so its mask must persist too.
-	 * Keep the ownership marker in the DT, not module memory, to avoid
-	 * accumulating disable_irq() references every time ane.ko reloads.
-	 */
 	if (of_property_read_bool(node, "apple,ane-polled-fault-irq"))
 		return 0;
 	prop = kzalloc(sizeof(*prop), GFP_KERNEL);
@@ -539,19 +776,6 @@ static int ane_mask_dart_irq_once(struct ane_device *ane)
 	return 0;
 }
 
-static void ane_clear_dart_errors(struct ane_device *ane)
-{
-	/* The ANE fault line combines the three T8020 DART instances. The
-	 * stock IOMMU handler acknowledges only dart0. Clear the other two
-	 * after quiescing the task manager on driver removal.
-	 */
-	u32 error1 = readl(ane->dart1 + ANE_DART_ERROR);
-	u32 error2 = readl(ane->dart2 + ANE_DART_ERROR);
-
-	writel(error1, ane->dart1 + ANE_DART_ERROR);
-	writel(error2, ane->dart2 + ANE_DART_ERROR);
-}
-
 static int ane_platform_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -570,6 +794,12 @@ static int ane_platform_probe(struct platform_device *pdev)
 
 	drm = &ane->drm;
 	drm->dev_private = ane;
+
+	INIT_LIST_HEAD(&ane->bo_list);
+	INIT_LIST_HEAD(&ane->mapped_list);
+	INIT_LIST_HEAD(&ane->preserved_list);
+	atomic_set(&ane->wedged, 0);
+	ane->removed = false;
 
 	err = ane_attach_genpd(ane);
 	if (err < 0) {
@@ -612,7 +842,6 @@ static int ane_platform_probe(struct platform_device *pdev)
 		goto detach_genpd;
 	}
 
-	/* Simply ioremap since it's a shared register zone */
 	ane->dart0 = devm_ioremap(dev, res->start, resource_size(res));
 	if (!ane->dart0) {
 		err = -ENOMEM;
@@ -632,9 +861,9 @@ static int ane_platform_probe(struct platform_device *pdev)
 	}
 
 	ane_iommu_remap_ttbr(ane);
+	ane_dart_clear_faults(ane);
 	ane_tm_enable(ane);
 
-	/* Measured 3sec on macos, but 1sec seems more stable */
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
 
@@ -649,7 +878,7 @@ static int ane_platform_probe(struct platform_device *pdev)
 	if (err < 0)
 		goto disable_pm;
 
-	dev_info(dev, "loaded ane!\n");
+	dev_info(dev, "loaded ane (per-job DART confinement + latch-first poll)!\n");
 
 	return 0;
 
@@ -667,12 +896,20 @@ static void ane_platform_remove(struct platform_device *pdev)
 	struct ane_device *ane = platform_get_drvdata(pdev);
 	int resumed = pm_runtime_resume_and_get(ane->dev);
 
+	mutex_lock(&ane->engine_lock);
+	ane->removed = true;
+	mutex_unlock(&ane->engine_lock);
+
 	drm_dev_unregister(&ane->drm);
 	if (resumed >= 0) {
 		ane_tm_disable(ane);
-		ane_clear_dart_errors(ane);
+		ane_dart_clear_faults(ane);
 		pm_runtime_put_noidle(ane->dev);
 	}
+	mutex_lock(&ane->engine_lock);
+	ane_reclaim_preserved(ane);
+	mutex_unlock(&ane->engine_lock);
+
 	pm_runtime_disable(ane->dev);
 	pm_runtime_dont_use_autosuspend(ane->dev);
 	ane_iommu_domain_free(ane);
@@ -682,14 +919,17 @@ static void ane_platform_remove(struct platform_device *pdev)
 static int __maybe_unused ane_runtime_suspend(struct device *dev)
 {
 	struct ane_device *ane = dev_get_drvdata(dev);
-	ane_iommu_invalidate_tlb(ane);
+
+	ane_dart_invalidate_all(ane);
 	return 0;
 }
 
 static int __maybe_unused ane_runtime_resume(struct device *dev)
 {
 	struct ane_device *ane = dev_get_drvdata(dev);
+
 	ane_iommu_remap_ttbr(ane);
+	ane_dart_clear_faults(ane);
 	ane_tm_enable(ane);
 	return 0;
 }
@@ -701,7 +941,6 @@ static const struct dev_pm_ops ane_pm_ops = {
 };
 // clang-format on
 
-/* T8020/T6000 registers */
 #define DART_T8020_STREAM_COMMAND	     0x20
 #define DART_T8020_STREAM_SELECT	     0x34
 #define DART_T8020_TTBR			     0x200
