@@ -46,6 +46,9 @@ void ane_dart_invalidate_all(struct ane_device *ane)
 	mutex_unlock(&ane->iommu_lock);
 }
 
+#define DART_T8020_ERROR_STREAM_MASK GENMASK(27, 24)
+#define DART_T8020_UNMANAGED_SID15_NOTTBR 0x8f000001U
+
 bool ane_dart_faulted(struct ane_device *ane, u64 *iova, u32 *status, int *bank)
 {
 	void __iomem *regs[3] = { ane->dart0, ane->dart1, ane->dart2 };
@@ -55,6 +58,16 @@ bool ane_dart_faulted(struct ane_device *ane, u64 *iova, u32 *status, int *bank)
 
 		if (!(err & DART_T8020_ERROR_FLAG))
 			continue;
+		if (i >= 1 && err == DART_T8020_UNMANAGED_SID15_NOTTBR) {
+			u64 addr = readl(regs[i] + DART_T8020_ERROR_ADDR_LO) |
+				   ((u64)readl(regs[i] + DART_T8020_ERROR_ADDR_HI) << 32);
+
+			dev_info_once(ane->dev,
+				      "ignoring unmanaged dart%d stream-15 NO_TTBR latch (status=%#x iova=%#llx)\n",
+				      i, err, addr);
+			writel(err, regs[i] + DART_T8020_ERROR);
+			continue;
+		}
 		if (bank)
 			*bank = i;
 		if (status)
