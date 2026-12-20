@@ -7,6 +7,7 @@
 #include <linux/atomic.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_mm.h>
@@ -59,6 +60,9 @@ struct ane_device {
 	struct mutex engine_lock;
 	struct ane_timeline *timeline;
 	struct dentry *timeline_file;
+	spinlock_t stats_lock;
+	u64 busy_ns, busy_since, completed_jobs;
+	bool stats_registered;
 };
 
 struct ane_hw {

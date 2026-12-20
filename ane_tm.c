@@ -17,6 +17,9 @@
 #include "ane_tm.h"
 
 static bool profile_submit;
+static bool stats;
+module_param(stats, bool, 0444);
+MODULE_PARM_DESC(stats, "Publish host submit-to-completion time and jobs for Coreglass");
 static bool profile_events;
 module_param(profile_events, bool, 0600);
 MODULE_PARM_DESC(profile_events, "Record raw TM events for profiled submissions in debugfs");
@@ -222,10 +225,56 @@ static int ane_timeline_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(ane_timeline);
 
+/* engine_lock serializes submissions. Readers can sample an open interval
+ * without waiting for the engine or triggering a runtime-PM transition. */
+static u64 ane_busy_ns(struct ane_device *ane, u64 now)
+{
+	return ane->busy_ns + (ane->busy_since ? now - ane->busy_since : 0);
+}
+
+static void ane_stats_update(struct ane_device *ane, bool begin)
+{
+	u64 now;
+
+	spin_lock(&ane->stats_lock);
+	now = ktime_get_ns();
+	if (begin) {
+		ane->busy_since = now;
+	} else {
+		ane->busy_ns = ane_busy_ns(ane, now);
+		ane->busy_since = 0;
+		ane->completed_jobs++;
+	}
+	spin_unlock(&ane->stats_lock);
+}
+
+static ssize_t ane_stats_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct ane_device *ane = dev_get_drvdata(dev);
+	u64 busy, jobs;
+	bool active;
+
+	spin_lock(&ane->stats_lock);
+	busy = ane_busy_ns(ane, ktime_get_ns());
+	jobs = ane->completed_jobs;
+	active = !!ane->busy_since;
+	spin_unlock(&ane->stats_lock);
+	return sysfs_emit(buf, "busy_ns %llu\njobs %llu\nin_flight %u\n",
+			  busy, jobs, (unsigned int)active);
+}
+static DEVICE_ATTR_RO(ane_stats);
+
 void ane_timeline_init(struct ane_device *ane)
 {
 	char name[96];
 
+	if (stats) {
+		spin_lock_init(&ane->stats_lock);
+		ane->stats_registered = !device_create_file(ane->dev, &dev_attr_ane_stats);
+		if (!ane->stats_registered)
+			dev_warn(ane->dev, "ane_stats unavailable\n");
+	}
 	ane->timeline = devm_kzalloc(ane->dev, sizeof(*ane->timeline), GFP_KERNEL);
 	if (!ane->timeline)
 		return;
@@ -236,6 +285,8 @@ void ane_timeline_init(struct ane_device *ane)
 
 void ane_timeline_remove(struct ane_device *ane)
 {
+	if (ane->stats_registered)
+		device_remove_file(ane->dev, &dev_attr_ane_stats);
 	debugfs_remove(ane->timeline_file);
 }
 
@@ -409,15 +460,22 @@ static int ane_tm_run(struct ane_device *ane, struct ane_request *req)
 int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 {
 	struct ane_timeline *t = ane->timeline;
+	bool record = req->profile_submit && t && READ_ONCE(profile_events);
 	int rc;
 
-	if (!req->profile_submit || !t || !READ_ONCE(profile_events))
-		return ane_tm_run(ane, req);
-	t->id++;
-	t->active = req;
-	tm_record(ane, 'B', -1, 0, 0, 0);
+	if (ane->stats_registered)
+		ane_stats_update(ane, true);
+	if (record) {
+		t->id++;
+		t->active = req;
+		tm_record(ane, 'B', -1, 0, 0, 0);
+	}
 	rc = ane_tm_run(ane, req);
-	tm_record(ane, 'F', -1, 0, 0, rc);
-	t->active = NULL;
+	if (record) {
+		tm_record(ane, 'F', -1, 0, 0, rc);
+		t->active = NULL;
+	}
+	if (ane->stats_registered)
+		ane_stats_update(ane, false);
 	return rc;
 }

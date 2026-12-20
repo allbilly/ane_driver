@@ -18,10 +18,22 @@ test = r'''
 #include <errno.h>
 #include <pthread.h>
 #include <string.h>
+#include <stdio.h>
+#include <sys/types.h>
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64;
 struct ane_request { u32 nid, td_count; };
-struct ane_device { struct ane_timeline *timeline; };
+struct ane_device {
+    struct ane_timeline *timeline;
+    pthread_mutex_t stats_lock;
+    u64 busy_ns, busy_since, completed_jobs;
+};
+#define spin_lock pthread_mutex_lock
+#define spin_unlock pthread_mutex_unlock
+struct device { struct ane_device *data; };
+struct device_attribute;
+#define dev_get_drvdata(d) ((d)->data)
+#define sysfs_emit(buf, ...) snprintf(buf, 4096, __VA_ARGS__)
 #define BIT(n) (1U << (n))
 static u64 ns;
 static u64 ktime_get_ns(void) { return ++ns; }
@@ -31,9 +43,10 @@ static u32 rd(u32 off) { assert(pos<64); ops[pos]=off; return values[pos++]; }
 #define tm_write32(a,o,v) do { u32 tmp=(v); assert(tmp==2); ops[pos++]=0x100+(o); } while(0)
 ''' + section('#define TM_IRQ_EVTC', '#define tm_read32') + section(
     '#define TM_SLOTS', 'static int ane_timeline_show') + section(
+    'static u64 ane_busy_ns', 'static DEVICE_ATTR_RO') + section(
     'static int ane_tm_collect_events', 'static int ane_tm_poll_step') + r'''
 static struct ane_timeline t;
-static struct ane_device dev = { &t };
+static struct ane_device dev = { .timeline=&t, .stats_lock=PTHREAD_MUTEX_INITIALIZER };
 static struct ane_request req = {7,4};
 static pthread_mutex_t engine = PTHREAD_MUTEX_INITIALIZER;
 static void *writer(void *arg) {
@@ -85,6 +98,23 @@ int main(void) {
     }
     assert(!pthread_join(th,NULL));
     assert(t.head==10006 && t.slots[(t.head-1)%TM_SLOTS].tick==9999);
+    ns=100;
+    ane_stats_update(&dev,true);
+    struct device d={&dev};
+    char buf[4096];
+    ane_stats_show(&d,NULL,buf);
+    assert(!strcmp(buf,"busy_ns 1\njobs 0\nin_flight 1\n"));
+    assert(ane_busy_ns(&dev,110)==9 && !dev.completed_jobs);
+    ns=120;
+    ane_stats_update(&dev,false);
+    assert(ane_busy_ns(&dev,200)==20 && dev.completed_jobs==1);
+    ns=220;
+    ane_stats_update(&dev,true);
+    ns=240;
+    ane_stats_update(&dev,false);
+    assert(ane_busy_ns(&dev,300)==40 && dev.completed_jobs==2);
+    ane_stats_show(&d,NULL,buf);
+    assert(!strcmp(buf,"busy_ns 40\njobs 2\nin_flight 0\n"));
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

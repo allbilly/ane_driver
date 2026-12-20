@@ -175,6 +175,14 @@ kernel update; a `.ko` is specific to its kernel build.
 
 ### Raw task-manager events
 
+Load with `stats=1` to expose `ane_stats` on the platform device, e.g.
+`/sys/class/accel/accel0/device/ane_stats` for Coreglass. This independent
+option defaults off. `busy_ns` counts serialized host TM execution windows
+including pre-launch drain, polling, cleanup and the in-flight tail.
+`jobs` counts completed execution attempts, including errors. `in_flight`
+is 1 while a TM execution window is open and 0 otherwise. Both counters start
+at zero on bind. Neither field measures DMA, PE cycles or SRAM stalls.
+
 With both `profile_submit=1` and `profile_events=1` (the latter defaults
 off), read `/sys/kernel/debug/ane_tm_<platform-device-name>` as root on a
 debugfs-enabled kernel. Each snapshot retains up to 256 records. Read the
