@@ -13,6 +13,7 @@
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/pm_runtime.h>
 #include "ane_dart.h"
 #include "ane_tm.h"
 
@@ -47,6 +48,32 @@ static const struct kernel_param_ops poll_sleep_us_ops = {
 };
 module_param_cb(poll_sleep_us, &poll_sleep_us_ops, &poll_sleep_us, 0644);
 MODULE_PARM_DESC(poll_sleep_us, "Completion poll sleep in microseconds (0 busy polls, 1 default, max 1000)");
+
+static bool perf_snapshot;
+module_param(perf_snapshot, bool, 0600);
+MODULE_PARM_DESC(perf_snapshot, "Capture raw H13 counters per traced submission (needs profile_submit=Y and profile_events=Y)");
+
+static unsigned int perf_mask = (1u << ANE_PERF_DESCRIPTORS) - 1;
+
+static int perf_mask_set(const char *value, const struct kernel_param *param)
+{
+	unsigned int mask;
+	int err = kstrtouint(value, 0, &mask);
+
+	if (err)
+		return err;
+	if (mask & ~((1u << ANE_PERF_DESCRIPTORS) - 1))
+		return -EINVAL;
+	WRITE_ONCE(*(unsigned int *)param->arg, mask);
+	return 0;
+}
+
+static const struct kernel_param_ops perf_mask_ops = {
+	.set = perf_mask_set,
+	.get = param_get_uint,
+};
+module_param_cb(perf_mask, &perf_mask_ops, &perf_mask, 0600);
+MODULE_PARM_DESC(perf_mask, "Descriptor bitmask for counter snapshots (default all ten)");
 
 static DEFINE_MUTEX(profile_lock);
 static char profile_last[384] = "no submissions profiled\n";
@@ -225,6 +252,45 @@ static int ane_timeline_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(ane_timeline);
 
+static int ane_perf_show(struct seq_file *s, void *unused)
+{
+	struct ane_device *ane = s->private;
+	struct ane_perf_sample *samples;
+	struct ane_perf_ring ring;
+	u64 n, first;
+
+	if (!ane->perf.slots || !ane->perf.capacity)
+		return 0;
+	samples = kvmalloc_array(ane->perf.capacity, sizeof(*samples), GFP_KERNEL);
+	if (!samples)
+		return -ENOMEM;
+	mutex_lock(&ane->engine_lock);
+	ring = ane->perf;
+	memcpy(samples, ring.slots, ring.capacity * sizeof(*samples));
+	mutex_unlock(&ane->engine_lock);
+	seq_printf(s, "# captured=%llu lost=%llu capacity=%u head=%llu\n",
+		   ring.captured, ring.lost, ring.capacity, ring.head);
+	first = ring.head > ring.capacity ? ring.head - ring.capacity : 0;
+	for (n = first; n < ring.head; n++) {
+		const struct ane_perf_sample *sample = &samples[n % ring.capacity];
+
+		seq_printf(s, "sample %llu id %llu ns %llu mask %#x status %#x\n",
+			   sample->seq, sample->id, sample->ns,
+			   sample->mask, sample->status);
+		for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
+			if (!(sample->mask & (1u << d)))
+				continue;
+			seq_printf(s, "d%d", d);
+			for (int i = 0; i < ANE_PERF_INSTANCES; i++)
+				seq_printf(s, " %llx", sample->raw[d][i]);
+			seq_putc(s, '\n');
+		}
+	}
+	kvfree(samples);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ane_perf);
+
 /* engine_lock serializes submissions. Readers can sample an open interval
  * without waiting for the engine or triggering a runtime-PM transition. */
 static u64 ane_busy_ns(struct ane_device *ane, u64 now)
@@ -265,6 +331,74 @@ static ssize_t ane_stats_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(ane_stats);
 
+#define ANE_PERF_SLOTS		  64
+
+/* ANEH13_PerfCtr register offsets in descriptor-table order, from the
+ * T8103 25G83 __DATA table (docs/freeane-driver-scope.md). */
+static const u32 ane_perf_offsets[ANE_PERF_DESCRIPTORS] = {
+	0x190c000, /* ANE_NE_NOMINAL_CYCLES */
+	0x190c008, /* ANE_NE_THROTTLE_CYCLES */
+	0x190c018, /* ANE_NE_COMPUTE_CYCLES */
+	0x190c020, /* ANE_NE_INPUT_STALL_CYCLE */
+	0x190c028, /* ANE_NE_OUTPUT_STALL_CYCLES */
+	0x190c030, /* ANE_NE_KERNEL_STALL_CYCLES */
+	0x190c010, /* ANE_L2_THROTTLE_CYCLES */
+	0x190c038, /* ANE_DMA_READWRITE_BYTES */
+	0x190c040, /* ANE_DMA_READ_BYTES */
+	0x190c048, /* ANE_DPE_ENERGY */
+};
+
+/* Keep MMIO disabled until the offline counter-access review is approved
+ * and its predictions are recorded. No runtime parameter bypasses this.
+ * The engine mapping is only 0x24000 bytes, so these offsets are not even
+ * mapped by this driver today. */
+#define ANE_PERF_MMIO_VERIFIED 0
+
+static bool ane_perf_ready(void *ctx)
+{
+	struct ane_device *ane = ctx;
+
+	if (!ANE_PERF_MMIO_VERIFIED || !READ_ONCE(perf_snapshot) ||
+	    !ane->engine || ane->removed || atomic_read(&ane->wedged))
+		return false;
+	return pm_runtime_active(ane->dev);
+}
+
+/* Mirrors Apple's read: low, high, then low/high pairs until two high words
+ * agree, at most 21 attempts. */
+static bool ane_perf_mmio_read(void *ctx, u32 offset, u64 *value)
+{
+	struct ane_device *ane = ctx;
+	u32 low, high, again;
+	int tries;
+
+	high = readl(ane->engine + offset + 4);
+	for (tries = 0; tries < 21; tries++) {
+		low = readl(ane->engine + offset);
+		again = readl(ane->engine + offset + 4);
+		if (again == high) {
+			*value = (u64)again << 32 | low;
+			return true;
+		}
+		high = again;
+	}
+	dev_warn_ratelimited(ane->dev, "unstable counter read at %#x\n", offset);
+	return false;
+}
+
+/* No overflow or reset status register has been identified. */
+static u32 ane_perf_status(void *ctx)
+{
+	return 0;
+}
+
+static const struct ane_perf_ops ane_perf_ops = {
+	.ready = ane_perf_ready,
+	.read = ane_perf_mmio_read,
+	.status = ane_perf_status,
+	.offsets = ane_perf_offsets,
+};
+
 void ane_timeline_init(struct ane_device *ane)
 {
 	char name[96];
@@ -281,6 +415,15 @@ void ane_timeline_init(struct ane_device *ane)
 	snprintf(name, sizeof(name), "ane_tm_%s", dev_name(ane->dev));
 	ane->timeline_file = debugfs_create_file(name, 0400, NULL, ane,
 						 &ane_timeline_fops);
+	ane->perf.slots = devm_kcalloc(ane->dev, ANE_PERF_SLOTS,
+				      sizeof(*ane->perf.slots), GFP_KERNEL);
+	if (!ane->perf.slots) {
+		dev_warn(ane->dev, "ane_perf unavailable\n");
+		return;
+	}
+	ane->perf.capacity = ANE_PERF_SLOTS;
+	snprintf(name, sizeof(name), "ane_perf_%s", dev_name(ane->dev));
+	ane->perf_file = debugfs_create_file(name, 0400, NULL, ane, &ane_perf_fops);
 }
 
 void ane_timeline_remove(struct ane_device *ane)
@@ -288,6 +431,7 @@ void ane_timeline_remove(struct ane_device *ane)
 	if (ane->stats_registered)
 		device_remove_file(ane->dev, &dev_attr_ane_stats);
 	debugfs_remove(ane->timeline_file);
+	debugfs_remove(ane->perf_file);
 }
 
 static int ane_tm_collect_events(struct ane_device *ane,
@@ -437,6 +581,13 @@ static int ane_tm_run(struct ane_device *ane, struct ane_request *req)
 		ane_tm_wedge(ane, req, err, finished, last_info);
 		return err;
 	}
+	/* Snapshot inside the powered window, after completion is confirmed
+	 * and before the queue is released. Joined to TM by submission id. */
+	if (req->profile_submit && ane->timeline && READ_ONCE(profile_events) &&
+	    READ_ONCE(perf_snapshot))
+		ane_perf_capture(&ane->perf, &ane_perf_ops, ane,
+				 ane->timeline->id, ktime_get_ns(),
+				 READ_ONCE(perf_mask));
 	tq_write32(ane, TQ_NID1(req->qid), status & ~1U);
 	rmb();
 	if (req->profile_submit)

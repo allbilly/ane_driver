@@ -13,6 +13,7 @@
 #include <drm/drm_mm.h>
 
 #include "uapi/drm/ane_accel.h"
+#include "ane_perf.h"
 
 #define ANE_DART_SCRATCH_MAX 64
 
@@ -60,6 +61,8 @@ struct ane_device {
 	struct mutex engine_lock;
 	struct ane_timeline *timeline;
 	struct dentry *timeline_file;
+	struct ane_perf_ring perf;
+	struct dentry *perf_file;
 	spinlock_t stats_lock;
 	u64 busy_ns, busy_since, completed_jobs;
 	bool stats_registered;

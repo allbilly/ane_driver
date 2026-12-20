@@ -199,6 +199,23 @@ units, reset behavior and relation to internal engine activity are unknown.
 Reading a snapshot takes the engine lock; avoid sampling during benchmarks.
 The original `profile_last` format is unchanged.
 
+The optional `perf_snapshot=1` parameter (with `profile_submit=1` and
+`profile_events=1`) snapshots raw H13 counters per traced submission in
+`/sys/kernel/debug/ane_perf_<platform-device-name>`. `perf_mask` selects
+descriptors (default all ten). Each sample uses the TM submission `id` and
+stores the sixteen raw 64-bit instance reads per descriptor. A counter that
+persists gives sixteen equal values; one that clears on read gives one value
+followed by zeros. The header reports `captured`, `lost` (overwritten) and
+`head`. Values are raw: no scale, wrap, reset or delta inference happens in
+the driver.
+
+Real MMIO capture is disabled at compile time (`ANE_PERF_MMIO_VERIFIED` in
+`ane_tm.c`) until the offline counter-access review is approved. The counter
+block at `0x190c000` is outside the driver's 0x24000-byte engine mapping, and
+the Linux power path does not establish Apple's firmware prerequisites. Host
+tests drive the ring through mock register ops only. Enabling MMIO requires a
+reviewed code change, not a module parameter.
+
 The optional `profile_submit=1` module parameter records the last submission
 in `/sys/module/ane/parameters/profile_last`, readable without sudo. It reports
 task count, enqueue/push/completion-wait/IRQ-drain/release wall times in
