@@ -11,11 +11,11 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #endif
 
-/* H13 counter block: ten 64-bit descriptors, each summed over sixteen
- * zero-stride instances by AppleH11ANEInterface. Raw values only; no
- * scale, wrap or reset inference happens here. */
+/* H13 counter block: ten 64-bit descriptors. The static M1 table selects one
+ * 64-bit read per descriptor; the sixteen-instance sum path needs runtime
+ * entry flags that are zero there. Raw values only; no scale, wrap or reset
+ * inference happens here. */
 #define ANE_PERF_DESCRIPTORS 10
-#define ANE_PERF_INSTANCES 16
 
 enum ane_perf_status {
 	ANE_PERF_RESET = 1u << 0,
@@ -37,7 +37,7 @@ struct ane_perf_ops {
 struct ane_perf_sample {
 	u64 seq, id, ns;
 	u32 mask, status;
-	u64 raw[ANE_PERF_DESCRIPTORS][ANE_PERF_INSTANCES];
+	u64 raw[ANE_PERF_DESCRIPTORS];
 };
 
 struct ane_perf_ring {

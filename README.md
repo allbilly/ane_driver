@@ -203,11 +203,12 @@ The optional `perf_snapshot=1` parameter (with `profile_submit=1` and
 `profile_events=1`) snapshots raw H13 counters per traced submission in
 `/sys/kernel/debug/ane_perf_<platform-device-name>`. `perf_mask` selects
 descriptors (default all ten). Each sample uses the TM submission `id` and
-stores the sixteen raw 64-bit instance reads per descriptor. A counter that
-persists gives sixteen equal values; one that clears on read gives one value
-followed by zeros. The header reports `captured`, `lost` (overwritten) and
-`head`. Values are raw: no scale, wrap, reset or delta inference happens in
-the driver.
+stores one raw 64-bit read per descriptor, mirroring Apple's static M1 path
+(its sixteen-instance sum needs runtime entry flags that are zero). Two
+snapshots with no intervening work tell a persistent counter (equal values)
+from one that clears on read (second is zero). The header reports `captured`,
+`lost` (overwritten) and `head`. Values are raw: no scale, wrap, reset or
+delta inference happens in the driver.
 
 Real MMIO capture is disabled at compile time (`ANE_PERF_MMIO_VERIFIED` in
 `ane_tm.c`) until the offline counter-access review is approved. The counter

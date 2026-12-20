@@ -252,45 +252,6 @@ static int ane_timeline_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(ane_timeline);
 
-static int ane_perf_show(struct seq_file *s, void *unused)
-{
-	struct ane_device *ane = s->private;
-	struct ane_perf_sample *samples;
-	struct ane_perf_ring ring;
-	u64 n, first;
-
-	if (!ane->perf.slots || !ane->perf.capacity)
-		return 0;
-	samples = kvmalloc_array(ane->perf.capacity, sizeof(*samples), GFP_KERNEL);
-	if (!samples)
-		return -ENOMEM;
-	mutex_lock(&ane->engine_lock);
-	ring = ane->perf;
-	memcpy(samples, ring.slots, ring.capacity * sizeof(*samples));
-	mutex_unlock(&ane->engine_lock);
-	seq_printf(s, "# captured=%llu lost=%llu capacity=%u head=%llu\n",
-		   ring.captured, ring.lost, ring.capacity, ring.head);
-	first = ring.head > ring.capacity ? ring.head - ring.capacity : 0;
-	for (n = first; n < ring.head; n++) {
-		const struct ane_perf_sample *sample = &samples[n % ring.capacity];
-
-		seq_printf(s, "sample %llu id %llu ns %llu mask %#x status %#x\n",
-			   sample->seq, sample->id, sample->ns,
-			   sample->mask, sample->status);
-		for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
-			if (!(sample->mask & (1u << d)))
-				continue;
-			seq_printf(s, "d%d %s", d, ane_perf_names[d]);
-			for (int i = 0; i < ANE_PERF_INSTANCES; i++)
-				seq_printf(s, " %llx", sample->raw[d][i]);
-			seq_putc(s, '\n');
-		}
-	}
-	kvfree(samples);
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(ane_perf);
-
 /* engine_lock serializes submissions. Readers can sample an open interval
  * without waiting for the engine or triggering a runtime-PM transition. */
 static u64 ane_busy_ns(struct ane_device *ane, u64 now)
@@ -336,16 +297,16 @@ static DEVICE_ATTR_RO(ane_stats);
 /* ANEH13_PerfCtr register offsets in descriptor-table order, from the
  * T8103 25G83 __DATA table (docs/freeane-driver-scope.md). */
 static const u32 ane_perf_offsets[ANE_PERF_DESCRIPTORS] = {
-	0x190c000, /* ANE_NE_NOMINAL_CYCLES */
-	0x190c008, /* ANE_NE_THROTTLE_CYCLES */
-	0x190c018, /* ANE_NE_COMPUTE_CYCLES */
-	0x190c020, /* ANE_NE_INPUT_STALL_CYCLE */
-	0x190c028, /* ANE_NE_OUTPUT_STALL_CYCLES */
-	0x190c030, /* ANE_NE_KERNEL_STALL_CYCLES */
-	0x190c010, /* ANE_L2_THROTTLE_CYCLES */
-	0x190c038, /* ANE_DMA_READWRITE_BYTES */
-	0x190c040, /* ANE_DMA_READ_BYTES */
-	0x190c048, /* ANE_DPE_ENERGY */
+	0x190c080, /* ANE_NE_NOMINAL_CYCLES */
+	0x190c088, /* ANE_NE_THROTTLE_CYCLES */
+	0x190c098, /* ANE_NE_COMPUTE_CYCLES */
+	0x190c0a0, /* ANE_NE_INPUT_STALL_CYCLE */
+	0x190c0a8, /* ANE_NE_OUTPUT_STALL_CYCLES */
+	0x190c0b0, /* ANE_NE_KERNEL_STALL_CYCLES */
+	0x190c090, /* ANE_L2_THROTTLE_CYCLES */
+	0x190c0b8, /* ANE_DMA_READWRITE_BYTES */
+	0x190c0c0, /* ANE_DMA_READ_BYTES */
+	0x190c0c8, /* ANE_DPE_ENERGY */
 };
 
 static const char *const ane_perf_names[ANE_PERF_DESCRIPTORS] = {
@@ -377,26 +338,14 @@ static bool ane_perf_ready(void *ctx)
 	return pm_runtime_active(ane->dev);
 }
 
-/* Mirrors Apple's read: low, high, then low/high pairs until two high words
- * agree, at most 21 attempts. */
+/* The static M1 table selects Apple's plain 64-bit read (0x92bbd8c), not the
+ * high-word-agreement helper, so mirror that. */
 static bool ane_perf_mmio_read(void *ctx, u32 offset, u64 *value)
 {
 	struct ane_device *ane = ctx;
-	u32 low, high, again;
-	int tries;
 
-	high = readl(ane->engine + offset + 4);
-	for (tries = 0; tries < 21; tries++) {
-		low = readl(ane->engine + offset);
-		again = readl(ane->engine + offset + 4);
-		if (again == high) {
-			*value = (u64)again << 32 | low;
-			return true;
-		}
-		high = again;
-	}
-	dev_warn_ratelimited(ane->dev, "unstable counter read at %#x\n", offset);
-	return false;
+	*value = readq(ane->engine + offset);
+	return true;
 }
 
 /* No overflow or reset status register has been identified. */
@@ -411,6 +360,43 @@ static const struct ane_perf_ops ane_perf_ops = {
 	.status = ane_perf_status,
 	.offsets = ane_perf_offsets,
 };
+
+static int ane_perf_show(struct seq_file *s, void *unused)
+{
+	struct ane_device *ane = s->private;
+	struct ane_perf_sample *samples;
+	struct ane_perf_ring ring;
+	u64 n, first;
+
+	if (!ane->perf.slots || !ane->perf.capacity)
+		return 0;
+	samples = kvmalloc_array(ane->perf.capacity, sizeof(*samples), GFP_KERNEL);
+	if (!samples)
+		return -ENOMEM;
+	mutex_lock(&ane->engine_lock);
+	ring = ane->perf;
+	memcpy(samples, ring.slots, ring.capacity * sizeof(*samples));
+	mutex_unlock(&ane->engine_lock);
+	seq_printf(s, "# captured=%llu lost=%llu capacity=%u head=%llu\n",
+		   ring.captured, ring.lost, ring.capacity, ring.head);
+	first = ring.head > ring.capacity ? ring.head - ring.capacity : 0;
+	for (n = first; n < ring.head; n++) {
+		const struct ane_perf_sample *sample = &samples[n % ring.capacity];
+
+		seq_printf(s, "sample %llu id %llu ns %llu mask %#x status %#x\n",
+			   sample->seq, sample->id, sample->ns,
+			   sample->mask, sample->status);
+		for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
+			if (!(sample->mask & (1u << d)))
+				continue;
+			seq_printf(s, "d%d %s %llx\n", d, ane_perf_names[d],
+				   sample->raw[d]);
+		}
+	}
+	kvfree(samples);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ane_perf);
 
 void ane_timeline_init(struct ane_device *ane)
 {

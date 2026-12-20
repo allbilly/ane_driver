@@ -12,7 +12,6 @@ struct fake {
 	u64 counters[ANE_PERF_DESCRIPTORS];
 	u32 offsets[ANE_PERF_DESCRIPTORS];
 	unsigned int reads;
-	unsigned int bad_offset;
 };
 
 static bool fake_ready(void *ctx)
@@ -54,7 +53,7 @@ int main(void)
 	};
 
 	for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
-		fake.offsets[d] = 0x190c000 + 8 * d;
+		fake.offsets[d] = 0x190c080 + 8 * d;
 		fake.counters[d] = 0x100 + d;
 	}
 
@@ -63,50 +62,52 @@ int main(void)
 	assert(!ane_perf_capture(&ring, &ops, &fake, 1, 10, 0x3ff));
 	assert(fake.reads == 0 && ring.captured == 0 && ring.head == 0);
 
-	/* Mask selects descriptors; each is read sixteen times. */
+	/* Mask selects descriptors, each read once. */
 	fake.ready = true;
 	assert(ane_perf_capture(&ring, &ops, &fake, 7, 1234, 0x5));
-	assert(fake.reads == 2 * ANE_PERF_INSTANCES);
+	assert(fake.reads == 2);
 	assert(slots[0].seq == 0 && slots[0].id == 7 && slots[0].ns == 1234);
 	assert(slots[0].mask == 0x5 && slots[0].status == 0);
-	for (int i = 0; i < ANE_PERF_INSTANCES; i++) {
-		assert(slots[0].raw[0][i] == 0x100);
-		assert(slots[0].raw[2][i] == 0x102);
-		assert(slots[0].raw[1][i] == 0);
-	}
+	assert(slots[0].raw[0] == 0x100 && slots[0].raw[2] == 0x102);
+	assert(slots[0].raw[1] == 0);
 
-	/* The raw per-instance values distinguish persistent counters from
-	 * counters that clear on read: 16v versus v followed by zeros. */
+	/* Adjacent snapshots with no intervening work distinguish persistent
+	 * counters from ones that clear on read. */
 	fake.reads = 0;
 	fake.clear_on_read = true;
 	fake.counters[0] = 9;
 	assert(ane_perf_capture(&ring, &ops, &fake, 8, 1235, 0x1));
-	assert(slots[1].raw[0][0] == 9);
-	for (int i = 1; i < ANE_PERF_INSTANCES; i++)
-		assert(slots[1].raw[0][i] == 0);
+	assert(slots[1].raw[0] == 9);
+	assert(ane_perf_capture(&ring, &ops, &fake, 9, 1236, 0x1));
+	assert(slots[0].raw[0] == 0);
+	fake.clear_on_read = false;
+	fake.counters[0] = 9;
+	assert(ane_perf_capture(&ring, &ops, &fake, 10, 1237, 0x1));
+	assert(slots[1].raw[0] == 9);
+	assert(ane_perf_capture(&ring, &ops, &fake, 11, 1238, 0x1));
+	assert(slots[0].raw[0] == 9);
 
 	/* Ring wrap reports the overwritten sample as lost. */
-	fake.clear_on_read = false;
-	assert(ane_perf_capture(&ring, &ops, &fake, 9, 1236, 0x1));
-	assert(ring.captured == 3 && ring.head == 3 && ring.lost == 1);
-	assert(slots[0].seq == 2 && slots[0].id == 9 && slots[1].seq == 1);
+	assert(ring.captured == 5 && ring.head == 5 && ring.lost == 3);
+	assert(slots[0].seq == 4 && slots[0].id == 11);
+	assert(slots[1].seq == 3 && slots[1].id == 10);
 
 	/* Status bits are recorded verbatim. */
 	fake.status = ANE_PERF_RESET | ANE_PERF_OVERFLOW;
-	assert(ane_perf_capture(&ring, &ops, &fake, 10, 1237, 0x1));
+	assert(ane_perf_capture(&ring, &ops, &fake, 12, 1239, 0x1));
 	assert(slots[1].status == (ANE_PERF_RESET | ANE_PERF_OVERFLOW));
 
 	/* A failed read is explicit; remaining descriptors are still read. */
 	fake.status = 0;
 	fake.fail_first = true;
 	fake.reads = 0;
-	assert(ane_perf_capture(&ring, &ops, &fake, 11, 1238, 0x3));
+	assert(ane_perf_capture(&ring, &ops, &fake, 13, 1240, 0x3));
 	assert(slots[0].status == ANE_PERF_READ_ERROR);
-	assert(fake.reads == 2 * ANE_PERF_INSTANCES);
+	assert(fake.reads == 2);
 
 	/* Masks are clamped to the descriptor count. */
 	fake.fail_first = false;
-	assert(ane_perf_capture(&ring, &ops, &fake, 12, 1239, ~0u));
+	assert(ane_perf_capture(&ring, &ops, &fake, 14, 1241, ~0u));
 	assert(slots[1].mask == (1u << ANE_PERF_DESCRIPTORS) - 1);
 
 	/* Missing inputs are rejected without touching ops. */
