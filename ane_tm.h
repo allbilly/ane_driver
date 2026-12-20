@@ -6,6 +6,9 @@
 
 #include "ane.h"
 
+void ane_timeline_init(struct ane_device *ane);
+void ane_timeline_remove(struct ane_device *ane);
+
 void ane_tm_enable(struct ane_device *ane);
 void ane_tm_disable(struct ane_device *ane);
 int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req);

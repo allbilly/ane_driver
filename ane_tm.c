@@ -6,6 +6,9 @@
  */
 
 #include <linux/iopoll.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/device.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -14,6 +17,9 @@
 #include "ane_tm.h"
 
 static bool profile_submit;
+static bool profile_events;
+module_param(profile_events, bool, 0600);
+MODULE_PARM_DESC(profile_events, "Record raw TM events for profiled submissions in debugfs");
 module_param(profile_submit, bool, 0644);
 MODULE_PARM_DESC(profile_submit, "Expose submission stage wall times and drained IRQ event counts");
 
@@ -158,6 +164,81 @@ static void ane_tm_push_tq(struct ane_device *ane, struct ane_request *req)
 	tm_write32(ane, TM_PUSH, TQ_PRTY_TABLE[qid] | (qid & 7) << 8);
 }
 
+/* Writers and snapshot readers serialize on engine_lock. Only the reader
+ * allocates a snapshot; no allocation or formatting in the event drain. */
+#define TM_SLOTS 256
+struct tm_record {
+	u64 id, ns;
+	u32 nid, tasks, info, tick;
+	int line, rc;
+	char kind;
+};
+
+struct ane_timeline {
+	u64 head, id;
+	struct ane_request *active;
+	struct tm_record slots[TM_SLOTS];
+};
+
+static void tm_record(struct ane_device *ane, char kind, int line,
+		      u32 info, u32 tick, int rc)
+{
+	struct ane_timeline *t = ane->timeline;
+	struct ane_request *r;
+
+	if (!t || !t->active)
+		return;
+	r = t->active;
+	t->slots[t->head++ % TM_SLOTS] = (struct tm_record) {
+		.id = t->id, .ns = ktime_get_ns(), .nid = r->nid,
+		.tasks = r->td_count, .kind = kind, .line = line,
+		.info = info, .tick = tick, .rc = rc,
+	};
+}
+
+static int ane_timeline_show(struct seq_file *s, void *unused)
+{
+	struct ane_device *ane = s->private;
+	struct ane_timeline *copy = kvmalloc(sizeof(*copy), GFP_KERNEL);
+	u64 first;
+
+	if (!copy)
+		return -ENOMEM;
+	mutex_lock(&ane->engine_lock);
+	memcpy(copy, ane->timeline, sizeof(*copy));
+	mutex_unlock(&ane->engine_lock);
+	first = copy->head > TM_SLOTS ? copy->head - TM_SLOTS : 0;
+	seq_printf(s, "# overwritten=%llu head=%llu\n", first, copy->head);
+	seq_puts(s, "# seq id ns nid tasks kind line info tick rc\n");
+	for (u64 i = first; i < copy->head; i++) {
+		struct tm_record *r = &copy->slots[i % TM_SLOTS];
+
+		seq_printf(s, "%llu %llu %llu %u %u %c %d %u %u %d\n",
+			   i, r->id, r->ns, r->nid, r->tasks, r->kind,
+			   r->line, r->info, r->tick, r->rc);
+	}
+	kvfree(copy);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ane_timeline);
+
+void ane_timeline_init(struct ane_device *ane)
+{
+	char name[96];
+
+	ane->timeline = devm_kzalloc(ane->dev, sizeof(*ane->timeline), GFP_KERNEL);
+	if (!ane->timeline)
+		return;
+	snprintf(name, sizeof(name), "ane_tm_%s", dev_name(ane->dev));
+	ane->timeline_file = debugfs_create_file(name, 0400, NULL, ane,
+						 &ane_timeline_fops);
+}
+
+void ane_timeline_remove(struct ane_device *ane)
+{
+	debugfs_remove(ane->timeline_file);
+}
+
 static int ane_tm_collect_events(struct ane_device *ane,
 				 struct ane_request *req, u32 *finished,
 				 u32 *counts, u32 *last_info)
@@ -165,14 +246,18 @@ static int ane_tm_collect_events(struct ane_device *ane,
 	for (unsigned int line = 0; line < 2; line++) {
 		u32 count = tm_read32(ane, TM_IRQ_EVTC(line));
 
-		if (count > ANE_TM_EVENTS_MAX)
+		if (count > ANE_TM_EVENTS_MAX) {
+			tm_record(ane, 'X', line, count, 0, -EIO);
 			return -EIO;
+		}
 		for (u32 n = 0; n < count; n++) {
 			u32 info = tm_read32(ane, TM_IRQ_INFO(line));
+			u32 tick;
 
 			tm_read32(ane, TM_IRQ_UNK1(line));
-			tm_read32(ane, TM_IRQ_TMST(line));
+			tick = tm_read32(ane, TM_IRQ_TMST(line));
 			tm_read32(ane, TM_IRQ_UNK2(line));
+			tm_record(ane, req ? 'E' : 'S', line, info, tick, 0);
 			if (counts)
 				counts[line]++;
 			if (last_info)
@@ -206,7 +291,7 @@ static void ane_tm_wedge(struct ane_device *ane, struct ane_request *req,
 	}
 }
 
-int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
+static int ane_tm_run(struct ane_device *ane, struct ane_request *req)
 {
 	u32 finished = 0;
 	u32 counts[2] = {};
@@ -237,6 +322,7 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 		return err;
 	}
 
+	tm_record(ane, 'P', -1, 0, 0, 0);
 	if (req->profile_submit)
 		start = ktime_get_ns();
 
@@ -318,4 +404,20 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 	}
 
 	return 0;
+}
+
+int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
+{
+	struct ane_timeline *t = ane->timeline;
+	int rc;
+
+	if (!req->profile_submit || !t || !READ_ONCE(profile_events))
+		return ane_tm_run(ane, req);
+	t->id++;
+	t->active = req;
+	tm_record(ane, 'B', -1, 0, 0, 0);
+	rc = ane_tm_run(ane, req);
+	tm_record(ane, 'F', -1, 0, 0, rc);
+	t->active = NULL;
+	return rc;
 }

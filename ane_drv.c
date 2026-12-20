@@ -874,6 +874,7 @@ static int ane_platform_probe(struct platform_device *pdev)
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 
+	ane_timeline_init(ane);
 	err = drm_dev_register(drm, 0);
 	if (err < 0)
 		goto disable_pm;
@@ -883,6 +884,7 @@ static int ane_platform_probe(struct platform_device *pdev)
 	return 0;
 
 disable_pm:
+	ane_timeline_remove(ane);
 	pm_runtime_disable(dev);
 	pm_runtime_dont_use_autosuspend(dev);
 	ane_iommu_domain_free(ane);
@@ -900,6 +902,7 @@ static void ane_platform_remove(struct platform_device *pdev)
 	ane->removed = true;
 	mutex_unlock(&ane->engine_lock);
 
+	ane_timeline_remove(ane);
 	drm_dev_unregister(&ane->drm);
 	if (resumed >= 0) {
 		ane_tm_disable(ane);

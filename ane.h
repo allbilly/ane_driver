@@ -57,6 +57,8 @@ struct ane_device {
 
 	struct mutex iommu_lock;
 	struct mutex engine_lock;
+	struct ane_timeline *timeline;
+	struct dentry *timeline_file;
 };
 
 struct ane_hw {

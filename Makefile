@@ -20,6 +20,7 @@ all: check-kernel overlay_blob.h
 
 .PHONY: test dkms-source dkms-install dkms-remove
 test:
+	$(PYTHON) tests/timeline.py
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/submit.c -o "$$tmp/submit"; \
 	"$$tmp/submit"; \

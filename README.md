@@ -173,6 +173,24 @@ kernel update; a `.ko` is specific to its kernel build.
 
 ## Submission profiling
 
+### Raw task-manager events
+
+With both `profile_submit=1` and `profile_events=1` (the latter defaults
+off), read `/sys/kernel/debug/ane_tm_<platform-device-name>` as root on a
+debugfs-enabled kernel. Each snapshot retains up to 256 records. Read the
+header before and after a short, exclusive run on the same binding. Reject
+the run if `overwritten` exceeds the starting `head`. No reads consume data.
+Disabling recording leaves the prior snapshot available until unbind.
+
+Rows contain decimal `seq id ns nid tasks kind line info tick rc`. `id` counts
+profiled executions, `ns` is host monotonic time. B begins execution, S marks
+a stale pre-launch event, P precedes push, E records a drained event, X is
+an invalid hardware event count (`info`), F records the return code. Only
+E/S carry raw 32-bit TM ticks. Drain order depends on line polling. Tick
+units, reset behavior and relation to internal engine activity are unknown.
+Reading a snapshot takes the engine lock; avoid sampling during benchmarks.
+The original `profile_last` format is unchanged.
+
 The optional `profile_submit=1` module parameter records the last submission
 in `/sys/module/ane/parameters/profile_last`, readable without sudo. It reports
 task count, enqueue/push/completion-wait/IRQ-drain/release wall times in
