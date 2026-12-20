@@ -63,6 +63,7 @@ struct ane_device {
 	struct dentry *timeline_file;
 	struct ane_perf_ring perf;
 	struct dentry *perf_file;
+	struct dentry *perf_pair_file;
 	spinlock_t stats_lock;
 	u64 busy_ns, busy_since, completed_jobs;
 	bool stats_registered;

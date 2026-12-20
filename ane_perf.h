@@ -21,22 +21,34 @@ enum ane_perf_status {
 	ANE_PERF_RESET = 1u << 0,
 	ANE_PERF_OVERFLOW = 1u << 1,
 	ANE_PERF_READ_ERROR = 1u << 2,
+	/* Counter width, reset behavior or clock semantics are unverified, so
+	 * deltas must not be trusted until calibration clears this. */
+	ANE_PERF_UNVERIFIED = 1u << 3,
 };
+
+struct ane_perf_desc {
+	const char *name;
+	u32 offset;
+};
+
+/* ANEH13_PerfCtr entries in descriptor-table order: name and register
+ * offset. Shared by the driver dump and the host tests. */
+extern const struct ane_perf_desc ane_perf_descriptors[ANE_PERF_DESCRIPTORS];
 
 struct ane_perf_ops {
 	/* True only inside the verified powered window with all flags set. */
 	bool (*ready)(void *ctx);
-	/* One high-word-agreement read. False means the value is unusable. */
+	/* One plain 64-bit read. False means the value is unusable. */
 	bool (*read)(void *ctx, u32 offset, u64 *value);
 	/* Optional hardware reset/overflow bits, or NULL. */
 	u32 (*status)(void *ctx);
-	/* ANE_PERF_DESCRIPTORS MMIO offsets, in descriptor-table order. */
-	const u32 *offsets;
 };
 
 struct ane_perf_sample {
 	u64 seq, id, ns;
 	u32 mask, status;
+	bool paired; /* end[] was captured */
+	u64 start[ANE_PERF_DESCRIPTORS];
 	u64 raw[ANE_PERF_DESCRIPTORS];
 };
 
@@ -46,9 +58,22 @@ struct ane_perf_ring {
 	u64 head, captured, lost;
 };
 
-/* Capture one submission. Overwrites the oldest sample when full and counts
- * it as lost. Returns false without any read unless ready(ctx). */
-bool ane_perf_capture(struct ane_perf_ring *ring, const struct ane_perf_ops *ops,
-		      void *ctx, u64 id, u64 ns, u32 mask);
+/* Capture the pre-submission snapshot into a new ring slot. Returns false
+ * without any read unless ready(ctx). */
+bool ane_perf_begin(struct ane_perf_ring *ring, const struct ane_perf_ops *ops,
+		    void *ctx, u64 id, u32 mask);
+
+/* Capture the post-submission snapshot into the most recent slot. Marks it
+ * paired. Returns false without any read unless ready(ctx). */
+bool ane_perf_end(struct ane_perf_ring *ring, const struct ane_perf_ops *ops,
+		  void *ctx, u64 ns);
+
+/* Read every selected descriptor twice with no intervening work. Persistent
+ * counters return equal pairs; a counter that clears on read returns its
+ * value followed by zero. Returns false without any read unless ready(ctx).
+ * On success, *status holds the hardware bits and any read errors. */
+bool ane_perf_pair(const struct ane_perf_ops *ops, void *ctx, u32 mask,
+		   u64 first[ANE_PERF_DESCRIPTORS],
+		   u64 second[ANE_PERF_DESCRIPTORS], u32 *status);
 
 #endif /* ANE_PERF_H */

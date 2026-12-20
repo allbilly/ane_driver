@@ -294,34 +294,6 @@ static DEVICE_ATTR_RO(ane_stats);
 
 #define ANE_PERF_SLOTS		  64
 
-/* ANEH13_PerfCtr register offsets in descriptor-table order, from the
- * T8103 25G83 __DATA table (docs/freeane-driver-scope.md). */
-static const u32 ane_perf_offsets[ANE_PERF_DESCRIPTORS] = {
-	0x190c080, /* ANE_NE_NOMINAL_CYCLES */
-	0x190c088, /* ANE_NE_THROTTLE_CYCLES */
-	0x190c098, /* ANE_NE_COMPUTE_CYCLES */
-	0x190c0a0, /* ANE_NE_INPUT_STALL_CYCLE */
-	0x190c0a8, /* ANE_NE_OUTPUT_STALL_CYCLES */
-	0x190c0b0, /* ANE_NE_KERNEL_STALL_CYCLES */
-	0x190c090, /* ANE_L2_THROTTLE_CYCLES */
-	0x190c0b8, /* ANE_DMA_READWRITE_BYTES */
-	0x190c0c0, /* ANE_DMA_READ_BYTES */
-	0x190c0c8, /* ANE_DPE_ENERGY */
-};
-
-static const char *const ane_perf_names[ANE_PERF_DESCRIPTORS] = {
-	"ANE_NE_NOMINAL_CYCLES",
-	"ANE_NE_THROTTLE_CYCLES",
-	"ANE_NE_COMPUTE_CYCLES",
-	"ANE_NE_INPUT_STALL_CYCLE",
-	"ANE_NE_OUTPUT_STALL_CYCLES",
-	"ANE_NE_KERNEL_STALL_CYCLES",
-	"ANE_L2_THROTTLE_CYCLES",
-	"ANE_DMA_READWRITE_BYTES",
-	"ANE_DMA_READ_BYTES",
-	"ANE_DPE_ENERGY",
-};
-
 /* Keep MMIO disabled until the offline counter-access review is approved
  * and its predictions are recorded. No runtime parameter bypasses this.
  * The engine mapping is only 0x24000 bytes, so these offsets are not even
@@ -348,17 +320,18 @@ static bool ane_perf_mmio_read(void *ctx, u32 offset, u64 *value)
 	return true;
 }
 
-/* No overflow or reset status register has been identified. */
+/* No overflow or reset status register has been identified, so the counter
+ * width and reset behavior stay unverified until calibration establishes
+ * them. */
 static u32 ane_perf_status(void *ctx)
 {
-	return 0;
+	return ANE_PERF_UNVERIFIED;
 }
 
 static const struct ane_perf_ops ane_perf_ops = {
 	.ready = ane_perf_ready,
 	.read = ane_perf_mmio_read,
 	.status = ane_perf_status,
-	.offsets = ane_perf_offsets,
 };
 
 static int ane_perf_show(struct seq_file *s, void *unused)
@@ -383,20 +356,58 @@ static int ane_perf_show(struct seq_file *s, void *unused)
 	for (n = first; n < ring.head; n++) {
 		const struct ane_perf_sample *sample = &samples[n % ring.capacity];
 
-		seq_printf(s, "sample %llu id %llu ns %llu mask %#x status %#x\n",
+		seq_printf(s, "sample %llu id %llu ns %llu mask %#x status %#x paired %u\n",
 			   sample->seq, sample->id, sample->ns,
-			   sample->mask, sample->status);
+			   sample->mask, sample->status, sample->paired);
 		for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
 			if (!(sample->mask & (1u << d)))
 				continue;
-			seq_printf(s, "d%d %s %llx\n", d, ane_perf_names[d],
-				   sample->raw[d]);
+			seq_printf(s, "s%d %s %llx\n", d, ane_perf_descriptors[d].name,
+				   sample->start[d]);
+			if (sample->paired)
+				seq_printf(s, "d%d %s %llx\n", d,
+					   ane_perf_descriptors[d].name,
+					   sample->raw[d]);
 		}
 	}
 	kvfree(samples);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ane_perf);
+
+/* Idle calibration: two reads of each descriptor with no intervening work.
+ * Equal nonzero values indicate a persistent counter; a value followed by
+ * zero indicates a counter that clears on read. Two zeros are inconclusive. */
+static int ane_perf_pair_show(struct seq_file *s, void *unused)
+{
+	struct ane_device *ane = s->private;
+	u64 first[ANE_PERF_DESCRIPTORS], second[ANE_PERF_DESCRIPTORS];
+	u32 mask, status;
+
+	if (!ANE_PERF_MMIO_VERIFIED) {
+		seq_puts(s, "# MMIO not verified\n");
+		return 0;
+	}
+	mutex_lock(&ane->engine_lock);
+	mask = READ_ONCE(perf_mask);
+	if (!ane_perf_pair(&ane_perf_ops, ane, mask, first, second, &status)) {
+		mutex_unlock(&ane->engine_lock);
+		seq_puts(s, "# not ready\n");
+		return 0;
+	}
+	mutex_unlock(&ane->engine_lock);
+	seq_printf(s, "# mask=%#x status=%#x\n", mask, status);
+	for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
+		if (!(mask & (1u << d)))
+			continue;
+		seq_printf(s, "a%d %s %llx\n", d, ane_perf_descriptors[d].name,
+			   first[d]);
+		seq_printf(s, "b%d %s %llx\n", d, ane_perf_descriptors[d].name,
+			   second[d]);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ane_perf_pair);
 
 void ane_timeline_init(struct ane_device *ane)
 {
@@ -423,6 +434,9 @@ void ane_timeline_init(struct ane_device *ane)
 	ane->perf.capacity = ANE_PERF_SLOTS;
 	snprintf(name, sizeof(name), "ane_perf_%s", dev_name(ane->dev));
 	ane->perf_file = debugfs_create_file(name, 0400, NULL, ane, &ane_perf_fops);
+	snprintf(name, sizeof(name), "ane_perf_pair_%s", dev_name(ane->dev));
+	ane->perf_pair_file = debugfs_create_file(name, 0400, NULL, ane,
+						 &ane_perf_pair_fops);
 }
 
 void ane_timeline_remove(struct ane_device *ane)
@@ -431,6 +445,7 @@ void ane_timeline_remove(struct ane_device *ane)
 		device_remove_file(ane->dev, &dev_attr_ane_stats);
 	debugfs_remove(ane->timeline_file);
 	debugfs_remove(ane->perf_file);
+	debugfs_remove(ane->perf_pair_file);
 }
 
 static int ane_tm_collect_events(struct ane_device *ane,
@@ -580,13 +595,8 @@ static int ane_tm_run(struct ane_device *ane, struct ane_request *req)
 		ane_tm_wedge(ane, req, err, finished, last_info);
 		return err;
 	}
-	/* Snapshot inside the powered window, after completion is confirmed
-	 * and before the queue is released. Joined to TM by submission id. */
-	if (req->profile_submit && ane->timeline && READ_ONCE(profile_events) &&
-	    READ_ONCE(perf_snapshot))
-		ane_perf_capture(&ane->perf, &ane_perf_ops, ane,
-				 ane->timeline->id, ktime_get_ns(),
-				 READ_ONCE(perf_mask));
+	/* The post-submission snapshot runs in ane_tm_execute, still inside the
+	 * ioctl's powered window, so it is recorded on every return path. */
 	tq_write32(ane, TQ_NID1(req->qid), status & ~1U);
 	rmb();
 	if (req->profile_submit)
@@ -611,6 +621,7 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 {
 	struct ane_timeline *t = ane->timeline;
 	bool record = req->profile_submit && t && READ_ONCE(profile_events);
+	bool perf = false;
 	int rc;
 
 	if (ane->stats_registered)
@@ -619,10 +630,15 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 		t->id++;
 		t->active = req;
 		tm_record(ane, 'B', -1, 0, 0, 0);
+		if (READ_ONCE(perf_snapshot))
+			perf = ane_perf_begin(&ane->perf, &ane_perf_ops, ane,
+					      t->id, READ_ONCE(perf_mask));
 	}
 	rc = ane_tm_run(ane, req);
 	if (record) {
 		tm_record(ane, 'F', -1, 0, 0, rc);
+		if (perf)
+			ane_perf_end(&ane->perf, &ane_perf_ops, ane, ktime_get_ns());
 		t->active = NULL;
 	}
 	if (ane->stats_registered)

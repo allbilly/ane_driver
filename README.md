@@ -203,17 +203,25 @@ The optional `perf_snapshot=1` parameter (with `profile_submit=1` and
 `profile_events=1`) snapshots raw H13 counters per traced submission in
 `/sys/kernel/debug/ane_perf_<platform-device-name>`. `perf_mask` selects
 descriptors (default all ten). Each sample uses the TM submission `id` and
-stores one raw 64-bit read per descriptor, mirroring Apple's static M1 path
-(its sixteen-instance sum needs runtime entry flags that are zero). Two
-snapshots with no intervening work tell a persistent counter (equal values)
-from one that clears on read (second is zero). The header reports `captured`,
-`lost` (overwritten) and `head`. Values are raw: no scale, wrap, reset or
-delta inference happens in the driver.
+stores one start and one end raw 64-bit read per descriptor, mirroring
+Apple's static M1 path (its sixteen-instance sum needs runtime entry flags
+that are zero). The dump prints `s` lines for the start and `d` lines for the
+end, plus `paired`. A separate `ane_perf_pair_<platform-device-name>` file
+reads each selected descriptor twice with no intervening work: equal values
+indicate a persistent counter, a value followed by zero a counter that clears
+on read, and two zeros are inconclusive. Samples carry an unverified status
+bit because counter width and reset behavior are unknown; deltas are only
+trustworthy after calibration clears it. The start read is taken after queue
+enqueue and before the push; the end read after the TM run returns, so a
+delta covers the submission window, not idle time. The header reports
+`captured`, `lost` (overwritten) and `head`. Values are raw: no scale, wrap or
+reset inference happens in the driver.
 
 Real MMIO capture is disabled at compile time (`ANE_PERF_MMIO_VERIFIED` in
 `ane_tm.c`) until the offline counter-access review is approved. The counter
-block at `0x190c000` is outside the driver's 0x24000-byte engine mapping, and
-the Linux power path does not establish Apple's firmware prerequisites. Host
+block (config `0x190c000`, descriptors `0x190c080`–`0x190c0c8`) is outside
+the driver's 0x24000-byte engine mapping, and the Linux power path does not
+establish Apple's firmware prerequisites. Host
 tests drive the ring through mock register ops only. Enabling MMIO requires a
 reviewed code change, not a module parameter.
 
