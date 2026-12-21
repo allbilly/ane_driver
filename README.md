@@ -242,8 +242,9 @@ Real MMIO capture is disabled at compile time (`ANE_PERF_MMIO_VERIFIED` in
 block (config `0x190c000`, descriptors `0x190c080`–`0x190c0c8`) is outside
 the driver's 0x24000-byte engine mapping; the T8103 macOS device tree places
 it at `0x26b90c000` inside the ANE's 32 MiB aperture at `0x26a000000`. The
-Linux power path does not
-establish Apple's clock or firmware prerequisites. Host
+driver maps an optional `perf` platform resource when present (current
+kernels provide none) and never falls back to `engine`. The Linux power path
+does not establish Apple's clock or firmware prerequisites. Host
 tests drive the ring through mock register ops only. Enabling MMIO requires a
 reviewed code change, not a module parameter.
 
