@@ -27,11 +27,16 @@
 #define CMD_BUF_BDX 0
 #define KRN_BUF_BDX 1
 
+static bool map_wc;
+module_param(map_wc, bool, 0644);
+MODULE_PARM_DESC(map_wc, "Map GEM buffers write-combining instead of cacheable (default N)");
+
 struct ane_bo {
 	struct drm_gem_object base;
 	struct list_head node;
 	struct list_head mapped_node;
 	struct drm_mm_node *mm;
+	struct sg_table sgt;
 	u32 npages;
 	struct page **pages;
 	dma_addr_t iova;
@@ -81,29 +86,21 @@ static int ane_iommu_map_batch(struct ane_device *ane, struct ane_bo *bo,
 			       int prot)
 {
 	size_t size = ane_bo_iova_size(bo->npages, ane->shift);
-	struct sg_table sgt;
 	unsigned long strays;
 	ssize_t mapped;
-	int err;
 
 	lockdep_assert_held(&ane->iommu_lock);
-	err = sg_alloc_table_from_pages(&sgt, bo->pages, bo->npages, 0, size,
-					GFP_KERNEL);
-	if (err)
-		return err;
-
-	mapped = iommu_map_sgtable(ane->domain, bo->iova, &sgt, prot);
+	mapped = iommu_map_sgtable(ane->domain, bo->iova, &bo->sgt, prot);
 	if (mapped == -EEXIST) {
 		strays = ane_iommu_clear_range(ane, bo->iova, bo->iova + size);
 		if (strays) {
 			dev_warn(ane->dev,
 				 "cleared %lu stray DART PTE(s) in %#llx+%#zx\n",
 				 strays, bo->iova, size);
-			mapped = iommu_map_sgtable(ane->domain, bo->iova, &sgt,
-						   prot);
+			mapped = iommu_map_sgtable(ane->domain, bo->iova,
+						   &bo->sgt, prot);
 		}
 	}
-	sg_free_table(&sgt);
 
 	if (mapped >= 0 && (size_t)mapped != size) {
 		ane_iommu_clear_range(ane, bo->iova, bo->iova + size);
@@ -146,11 +143,13 @@ static int ane_iommu_reserve(struct ane_device *ane, struct ane_bo *bo)
 	return 0;
 }
 
-static int ane_bo_dart_map(struct ane_device *ane, struct ane_bo *bo)
+static int ane_bo_dart_map_locked(struct ane_device *ane, struct ane_bo *bo,
+				  bool *dirty)
 {
 	int err;
 
 	lockdep_assert_held(&ane->engine_lock);
+	lockdep_assert_held(&ane->iommu_lock);
 	if (bo->mapped)
 		return 0;
 	if (!bo->mm)
@@ -158,47 +157,44 @@ static int ane_bo_dart_map(struct ane_device *ane, struct ane_bo *bo)
 	if (WARN_ON_ONCE(ane_dart_scratch_in(ane, bo->mm)))
 		return -EBUSY;
 
-	mutex_lock(&ane->iommu_lock);
-	err = ane_iommu_map_batch(ane, bo, IOMMU_READ | IOMMU_WRITE);
-	if (!err) {
-		bo->mm->color = ANE_MM_BO_MAPPED;
-		ane_dart_invalidate_all_locked(ane);
-	}
-	mutex_unlock(&ane->iommu_lock);
+	err = ane_iommu_map_batch(ane, bo,
+				  IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
 	if (err < 0)
 		return err;
 
+	bo->mm->color = ANE_MM_BO_MAPPED;
 	bo->mapped = true;
 	list_add_tail(&bo->mapped_node, &ane->mapped_list);
+	*dirty = true;
 	return 0;
 }
 
-static void ane_bo_dart_unmap(struct ane_device *ane, struct ane_bo *bo)
+static bool ane_bo_dart_unmap_locked(struct ane_device *ane, struct ane_bo *bo,
+				     struct iommu_iotlb_gather *gather)
 {
 	size_t size = ane_bo_iova_size(bo->npages, ane->shift);
 	size_t unmapped;
 
 	lockdep_assert_held(&ane->engine_lock);
+	lockdep_assert_held(&ane->iommu_lock);
 	if (!bo->mapped)
-		return;
+		return false;
 
-	mutex_lock(&ane->iommu_lock);
-	unmapped = iommu_unmap(ane->domain, bo->iova, size);
+	unmapped = iommu_unmap_fast(ane->domain, bo->iova, size, gather);
 	if (unmapped != size) {
 		dev_err(ane->dev, "unmap short at %#llx+%#zx: %zu\n",
 			bo->iova, size, unmapped);
 		ane_iommu_clear_range(ane, bo->iova, bo->iova + size);
 	}
 	bo->mm->color = ANE_MM_BO_UNMAPPED;
-	ane_dart_invalidate_all_locked(ane);
-	mutex_unlock(&ane->iommu_lock);
-
 	list_del_init(&bo->mapped_node);
 	bo->mapped = false;
+	return true;
 }
 
 static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 {
+	struct iommu_iotlb_gather gather;
 	struct drm_mm_node *mm = bo->mm;
 
 	lockdep_assert_held(&ane->engine_lock);
@@ -206,10 +202,12 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 		return;
 
 	list_del_init(&bo->node);
-	ane_bo_dart_unmap(ane, bo);
-	WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
+	iommu_iotlb_gather_init(&gather);
 
 	mutex_lock(&ane->iommu_lock);
+	if (ane_bo_dart_unmap_locked(ane, bo, &gather))
+		ane_dart_invalidate_all_locked(ane);
+	WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
 	drm_mm_remove_node(mm);
 	bo->mm = NULL;
 	bo->iova = 0;
@@ -221,25 +219,34 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
 			    int count)
 {
+	struct iommu_iotlb_gather gather;
 	struct ane_bo *bo, *tmp;
+	bool dirty = false;
 	u64 seq;
-	int err;
+	int err = 0;
 
 	lockdep_assert_held(&ane->engine_lock);
 	seq = ++ane->job_seq;
 	for (int i = 0; i < count; i++)
 		job[i]->job_seq = seq;
 
+	iommu_iotlb_gather_init(&gather);
+	mutex_lock(&ane->iommu_lock);
+
 	list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
 		if (bo->job_seq != seq)
-			ane_bo_dart_unmap(ane, bo);
+			dirty |= ane_bo_dart_unmap_locked(ane, bo, &gather);
 
 	for (int i = 0; i < count; i++) {
-		err = ane_bo_dart_map(ane, job[i]);
+		err = ane_bo_dart_map_locked(ane, job[i], &dirty);
 		if (err)
-			return err;
+			break;
 	}
-	return 0;
+
+	if (dirty)
+		ane_dart_invalidate_all_locked(ane);
+	mutex_unlock(&ane->iommu_lock);
+	return err;
 }
 
 static void ane_preserve_bo(struct ane_device *ane, struct ane_bo *bo)
@@ -328,6 +335,7 @@ static void ane_gem_object_free(struct drm_gem_object *gem)
 	}
 	mutex_unlock(&ane->engine_lock);
 
+	sg_free_table(&bo->sgt);
 	if (bo->pages) {
 		drm_gem_put_pages(gem, bo->pages, true, true);
 		bo->pages = NULL;
@@ -407,6 +415,12 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 		bo->pages = NULL;
 		goto put_object;
 	}
+
+	err = sg_alloc_table_from_pages(&bo->sgt, bo->pages, bo->npages, 0,
+					ane_bo_iova_size(bo->npages, ane->shift),
+					GFP_KERNEL);
+	if (err)
+		goto put_object;
 
 	mutex_lock(&ane->engine_lock);
 	if (ane->removed || atomic_read(&ane->wedged)) {
@@ -630,8 +644,9 @@ static int ane_drm_mmap(struct file *file, struct vm_area_struct *vma)
 
 	vm_flags_mod(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP, VM_PFNMAP);
 
-	vma->vm_page_prot =
-		pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
+	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+	if (READ_ONCE(map_wc))
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 	vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
 
 	if (vma_pages(vma) == 0)

@@ -22,9 +22,9 @@ static int ane_dart_invalidate_bank(struct ane_device *ane, void __iomem *regs,
 	writel(0x1, regs + DART_T8020_STREAM_SELECT);
 	writel(DART_T8020_STREAM_COMMAND_INVALIDATE,
 	       regs + DART_T8020_STREAM_COMMAND);
-	ret = readl_poll_timeout(regs + DART_T8020_STREAM_COMMAND, cmd,
-				 !(cmd & DART_T8020_STREAM_COMMAND_BUSY),
-				 1, 100);
+	ret = readl_poll_timeout_atomic(regs + DART_T8020_STREAM_COMMAND, cmd,
+					!(cmd & DART_T8020_STREAM_COMMAND_BUSY),
+					1, 100);
 	if (ret)
 		dev_err(ane->dev, "DART bank %d TLB invalidate timed out\n",
 			bank);
@@ -164,7 +164,8 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	}
 
 	ret = iommu_map(ane->domain, iova, page_to_phys(page),
-			BIT(ane->shift), IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+			BIT(ane->shift), IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE,
+			GFP_KERNEL);
 	if (ret) {
 		if (node) {
 			drm_mm_remove_node(node);

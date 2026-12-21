@@ -292,6 +292,13 @@ The one-second submission timeout is unchanged. Updating this parameter
 normally requires root; keep it at 1 outside an explicit experiment. The new
 control is build checked; interval comparisons still need hardware validation.
 
+GEM buffers are mapped cacheable (`MT_NORMAL`) by default with `IOMMU_CACHE`
+and batched per-job DART TLB invalidations, since T8103 DART DMA is hardware
+cache-coherent; this raises CPU BO readout from ~0.23 GB/s/core (`MT_NORMAL_NC`)
+to ~46–55 GB/s. Set `map_wc=1` (runtime writable via
+`/sys/module/ane/parameters/map_wc`) to restore legacy `pgprot_writecombine`
+mappings for A/B testing.
+
 On this M1, the unchanged 1,779-task Whisper stream was profiled on all three
 clips with bitwise output checks. Median dispatch was 14.20 ms, including
 14.16 ms in completion wait, 0.009 ms enqueue and 0.011 ms IRQ drain. Thus
