@@ -824,6 +824,17 @@ static int ane_platform_probe(struct platform_device *pdev)
 		goto detach_genpd;
 	}
 
+	/* Optional counter window. Absent on current kernels, so the gated
+	 * collector stays inert; never fall back to ane->engine. */
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "perf");
+	if (res) {
+		ane->perf_base = devm_ioremap_resource(dev, res);
+		if (IS_ERR(ane->perf_base)) {
+			err = PTR_ERR(ane->perf_base);
+			goto detach_genpd;
+		}
+	}
+
 	ane->dart1 = devm_platform_ioremap_resource_byname(pdev, "dart1");
 	if (IS_ERR(ane->dart1)) {
 		err = PTR_ERR(ane->dart1);

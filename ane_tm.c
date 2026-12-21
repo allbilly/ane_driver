@@ -305,7 +305,7 @@ static bool ane_perf_ready(void *ctx)
 	struct ane_device *ane = ctx;
 
 	if (!ANE_PERF_MMIO_VERIFIED || !READ_ONCE(perf_snapshot) ||
-	    !ane->engine || ane->removed || atomic_read(&ane->wedged))
+	    !ane->perf_base || ane->removed || atomic_read(&ane->wedged))
 		return false;
 	return pm_runtime_active(ane->dev);
 }
@@ -316,7 +316,7 @@ static bool ane_perf_mmio_read(void *ctx, u32 offset, u64 *value)
 {
 	struct ane_device *ane = ctx;
 
-	*value = readq(ane->engine + offset);
+	*value = readq(ane->perf_base + offset);
 	return true;
 }
 

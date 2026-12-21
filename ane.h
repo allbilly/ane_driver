@@ -34,6 +34,7 @@ struct ane_device {
 	int pd_count;
 
 	void __iomem *engine;
+	void __iomem *perf_base;
 	void __iomem *dart0;
 	void __iomem *dart1;
 	void __iomem *dart2;
