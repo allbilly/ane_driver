@@ -781,7 +781,7 @@ static int ane_platform_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct ane_device *ane;
 	struct drm_device *drm;
-	struct resource *res;
+	struct resource *res, *engine_res;
 	int err;
 
 	ane = devm_drm_dev_alloc(dev, &ane_drm_driver, struct ane_device, drm);
@@ -831,8 +831,24 @@ static int ane_platform_probe(struct platform_device *pdev)
 	 * out-of-bounds read. */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "perf");
 	if (res) {
+		engine_res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+							 "engine");
 		if (resource_size(res) < ANE_PERF_WINDOW_SIZE) {
 			dev_err(dev, "perf resource too small: %pR\n", res);
+			err = -EINVAL;
+			goto detach_genpd;
+		}
+		/* The window must start at the counter block: descriptor
+		 * offsets are translated from the ANE aperture into it, so a
+		 * shifted or misaligned start would read the wrong registers
+		 * (and a read can hang an unclocked block). */
+		if (!IS_ALIGNED(res->start, ANE_PERF_WINDOW_SIZE)) {
+			dev_err(dev, "perf resource not page-aligned: %pR\n", res);
+			err = -EINVAL;
+			goto detach_genpd;
+		}
+		if (engine_res && resource_overlaps(res, engine_res)) {
+			dev_err(dev, "perf resource overlaps engine: %pR\n", res);
 			err = -EINVAL;
 			goto detach_genpd;
 		}

@@ -196,6 +196,12 @@ int main(void)
 
 	/* Missing inputs are rejected without touching ops. */
 	fake.ready = true;
+	/* mask 0 reads no descriptor: config-only inspection uses this. */
+	fake.reads = 0;
+	fake.status = ANE_PERF_UNVERIFIED;
+	assert(ane_perf_pair(&fake_ops, &fake, 0, first, second, &status));
+	assert(fake.reads == 0 && status == ANE_PERF_UNVERIFIED);
+	fake.status = 0;
 	assert(!ane_perf_begin(NULL, &fake_ops, &fake, 1, 1));
 	assert(!ane_perf_begin(&ring, NULL, &fake, 1, 1));
 	assert(!ane_perf_begin(&ring, &fake_ops, NULL, 1, 1));

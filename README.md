@@ -226,7 +226,8 @@ d0 ANE_NE_NOMINAL_CYCLES 1
 ...
 ```
 
-The pair file prints the two reads for each selected descriptor:
+The pair file reads the config register first, then the two reads of each
+selected descriptor:
 
 ```text
 # mask=0x3ff status=0x8
@@ -238,7 +239,11 @@ b0 ANE_NE_NOMINAL_CYCLES 0
 
 The `cfg` line is the read-only config register at the window base, omitted
 if that read fails; it separates disabled counters from enabled counters that
-read zero. The pair read holds a runtime-PM reference across both reads.
+read zero. `perf_mask=0` performs only that config read, so it is the smallest
+possible first MMIO exposure. Apple's Start value `0x00000fff00000fff` and Stop
+value `0x0000000000000fff` share the low `0xfff` bits; only bits 32-43 differ,
+so the low bits do not indicate enablement. The pair read holds a runtime-PM
+reference across both reads.
 
 Status bit 3 is unverified, bit 2 is a read error, and bits 0–1 are reserved
 for reset and overflow once a status source is identified.
