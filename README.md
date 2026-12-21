@@ -1,5 +1,9 @@
 # ANE runtime device tree overlay and loadable KMD
 
+## Known issues
+
+- [ ] [H13 performance counter access](docs/h13-counters.md) remains blocked. Both one-shot probes are retired.
+
 This standalone driver was extracted from [allbilly/ane](https://github.com/allbilly/ane/blob/ec00e48bb3312b5df4a63dfd2fa48a9a42334ac2/kmod/README.md). Stock Asahi device trees omit its
 ANE, DART and six power controller nodes. This package supplies those resources
 with a runtime overlay; the kernel image and boot DTB do not need to be rebuilt.
