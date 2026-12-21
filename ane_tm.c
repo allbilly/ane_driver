@@ -386,9 +386,9 @@ DEFINE_SHOW_ATTRIBUTE(ane_perf);
 static int ane_perf_pair_show(struct seq_file *s, void *unused)
 {
 	struct ane_device *ane = s->private;
-	u64 first[ANE_PERF_DESCRIPTORS], second[ANE_PERF_DESCRIPTORS], config;
+	u64 first[ANE_PERF_DESCRIPTORS], second[ANE_PERF_DESCRIPTORS], config = 0;
 	u32 mask, status = 0;
-	bool ready, config_read;
+	bool ready;
 	int err;
 
 	if (!ANE_PERF_MMIO_VERIFIED) {
@@ -408,21 +408,20 @@ static int ane_perf_pair_show(struct seq_file *s, void *unused)
 	}
 	mutex_lock(&ane->engine_lock);
 	mask = READ_ONCE(perf_mask);
-	/* Config first: it is the diagnostic that separates a disabled block
-	 * from counters that are enabled but read zero, so capture it before
-	 * any descriptor access can fail or stall. perf_mask=0 therefore does
-	 * exactly one MMIO read (config only). */
-	config_read = ane_perf_mmio_read(ane, ANE_PERF_WINDOW_BASE, &config);
-	ready = ane_perf_pair(&ane_perf_ops, ane, mask, first, second, &status);
+	/* ane_perf_pair checks readiness before any access and reads config
+	 * before any descriptor, so perf_mask=0 does exactly one MMIO read.
+	 * The engine lock keeps the device state used by that check stable. */
+	ready = ane_perf_pair(&ane_perf_ops, ane, mask, first, second, &config,
+			      &status);
 	mutex_unlock(&ane->engine_lock);
 	pm_runtime_mark_last_busy(ane->dev);
 	pm_runtime_put_autosuspend(ane->dev);
-	seq_printf(s, "# mask=%#x status=%#x\n", mask, ready ? status : 0);
+	seq_printf(s, "# mask=%#x status=%#x\n", mask, status);
 	/* Read-only config state: separates disabled counters from enabled
 	 * counters that read zero. Never write it without a new access review.
 	 * Start and Stop both leave the low 0xfff bits set; only bits 32-43
 	 * differ, so the low bits are not evidence of enablement. */
-	if (config_read)
+	if (ready)
 		seq_printf(s, "cfg ANE_PERF_CONFIG %llx\n", config);
 	if (!ready) {
 		seq_puts(s, "# not ready\n");

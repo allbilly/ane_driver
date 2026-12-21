@@ -9,9 +9,14 @@ struct fake {
 	bool ready;
 	int fail_index;
 	bool clear_on_read;
+	bool fail_config;
 	u32 status;
 	u64 counters[ANE_PERF_DESCRIPTORS];
+	u64 config;
 	unsigned int reads;
+	unsigned int config_reads;
+	unsigned int order[64];
+	unsigned int order_len;
 };
 
 static bool fake_ready(void *ctx)
@@ -27,10 +32,20 @@ static bool fake_read(void *ctx, u32 offset, u64 *value)
 
 	assert(ane_perf_window_offset(offset, &window));
 	assert(window == offset - ANE_PERF_WINDOW_BASE);
+	assert(f->order_len < 64);
 	for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++)
 		if (ane_perf_descriptors[d].offset == offset)
 			index = d;
+	if (offset == ANE_PERF_WINDOW_BASE) {
+		f->order[f->order_len++] = 0;
+		f->config_reads++;
+		if (f->fail_config)
+			return false;
+		*value = f->config;
+		return true;
+	}
 	assert(index >= 0);
+	f->order[f->order_len++] = index + 1;
 	if (index == f->fail_index)
 		return false;
 	f->reads++;
@@ -110,7 +125,7 @@ int main(void)
 	struct ane_perf_sample slots[2];
 	struct ane_perf_ring ring = { .slots = slots, .capacity = 2 };
 	struct fake fake = { .ready = true, .fail_index = -1 };
-	u64 first[ANE_PERF_DESCRIPTORS], second[ANE_PERF_DESCRIPTORS];
+	u64 first[ANE_PERF_DESCRIPTORS], second[ANE_PERF_DESCRIPTORS], config;
 	u32 status;
 
 	test_descriptor_table();
@@ -174,40 +189,62 @@ int main(void)
 	/* Idle pair: persistent counters repeat, clearing ones drop to zero. */
 	fake.clear_on_read = false;
 	fake.counters[3] = 0x55;
-	assert(ane_perf_pair(&fake_ops, &fake, 0x8, first, second, &status));
+	assert(ane_perf_pair(&fake_ops, &fake, 0x8, first, second, &config, &status));
 	assert(first[3] == 0x55 && second[3] == 0x55 && status == 0);
 	fake.clear_on_read = true;
-	assert(ane_perf_pair(&fake_ops, &fake, 0x8, first, second, &status));
+	assert(ane_perf_pair(&fake_ops, &fake, 0x8, first, second, &config, &status));
 	assert(first[3] == 0x55 && second[3] == 0);
 	/* Two zeros cannot distinguish persistent from clearing. */
-	assert(ane_perf_pair(&fake_ops, &fake, 0x8, first, second, &status));
+	assert(ane_perf_pair(&fake_ops, &fake, 0x8, first, second, &config, &status));
 	assert(first[3] == 0 && second[3] == 0);
 	fake.clear_on_read = false;
 
+	/* Config is read first. Mask 0 is config-only; mask 0x100 selects
+	 * DMA read (index 8) and reads it twice after config. */
+	fake.config = 0x00000fff00000fff;
+	fake.reads = fake.config_reads = fake.order_len = 0;
+	assert(ane_perf_pair(&fake_ops, &fake, 0, first, second, &config, &status));
+	assert(fake.config_reads == 1 && fake.reads == 0);
+	assert(config == 0x00000fff00000fff);
+	assert(fake.order_len == 1 && fake.order[0] == 0);
+	fake.reads = fake.config_reads = fake.order_len = 0;
+	assert(ane_perf_pair(&fake_ops, &fake, 0x100, first, second, &config, &status));
+	assert(fake.config_reads == 1 && fake.reads == 2);
+	assert(fake.order_len == 3 && fake.order[0] == 0 &&
+	       fake.order[1] == 9 && fake.order[2] == 9);
+	/* A failed config read stops before any descriptor. */
+	fake.fail_config = true;
+	fake.reads = 0;
+	status = 0;
+	assert(!ane_perf_pair(&fake_ops, &fake, 0x1, first, second, &config, &status));
+	assert(fake.reads == 0 && (status & ANE_PERF_READ_ERROR));
+	fake.fail_config = false;
+
 	/* Pair status includes read errors; not ready does no reads. */
 	fake.fail_index = 2;
-	assert(ane_perf_pair(&fake_ops, &fake, 0x4, first, second, &status));
+	assert(ane_perf_pair(&fake_ops, &fake, 0x4, first, second, &config, &status));
 	assert(status & ANE_PERF_READ_ERROR);
 	fake.fail_index = -1;
-	fake.reads = 0;
+	fake.reads = fake.config_reads = 0;
 	fake.ready = false;
-	assert(!ane_perf_pair(&fake_ops, &fake, 0x1, first, second, &status));
-	assert(fake.reads == 0);
+	assert(!ane_perf_pair(&fake_ops, &fake, 0x1, first, second, &config, &status));
+	assert(fake.reads == 0 && fake.config_reads == 0);
 
 	/* Missing inputs are rejected without touching ops. */
 	fake.ready = true;
-	/* mask 0 reads no descriptor: config-only inspection uses this. */
-	fake.reads = 0;
+	fake.reads = fake.config_reads = 0;
 	fake.status = ANE_PERF_UNVERIFIED;
-	assert(ane_perf_pair(&fake_ops, &fake, 0, first, second, &status));
-	assert(fake.reads == 0 && status == ANE_PERF_UNVERIFIED);
+	assert(ane_perf_pair(&fake_ops, &fake, 0, first, second, &config, &status));
+	assert(fake.reads == 0 && fake.config_reads == 1 &&
+	       status == ANE_PERF_UNVERIFIED);
 	fake.status = 0;
 	assert(!ane_perf_begin(NULL, &fake_ops, &fake, 1, 1));
 	assert(!ane_perf_begin(&ring, NULL, &fake, 1, 1));
 	assert(!ane_perf_begin(&ring, &fake_ops, NULL, 1, 1));
 	assert(!ane_perf_end(&ring, NULL, &fake, 1));
-	assert(!ane_perf_pair(&fake_ops, &fake, 1, first, second, NULL));
-	assert(!ane_perf_pair(NULL, &fake, 1, first, second, &status));
+	assert(!ane_perf_pair(&fake_ops, &fake, 1, first, second, &config, NULL));
+	assert(!ane_perf_pair(&fake_ops, &fake, 1, first, second, NULL, &status));
+	assert(!ane_perf_pair(NULL, &fake, 1, first, second, &config, &status));
 	{
 		struct ane_perf_ring empty = {};
 		assert(!ane_perf_begin(&empty, &fake_ops, &fake, 1, 1));

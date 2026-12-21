@@ -23,6 +23,10 @@ typedef uint64_t u64;
  * and a read never runs past the mapping. */
 #define ANE_PERF_WINDOW_BASE 0x190c000u
 #define ANE_PERF_WINDOW_SIZE 0x1000u
+/* T8103 engine subrange offset in the ANE aperture (engine starts at
+ * 0x26bc04000 inside the aperture at 0x26a000000). Used only to cross-check
+ * a "perf" resource that claims the counter block on T8103. */
+#define ANE_PERF_ENGINE_APERTURE_OFFSET 0x1c04000u
 
 enum ane_perf_status {
 	ANE_PERF_RESET = 1u << 0,
@@ -80,12 +84,14 @@ bool ane_perf_begin(struct ane_perf_ring *ring, const struct ane_perf_ops *ops,
 bool ane_perf_end(struct ane_perf_ring *ring, const struct ane_perf_ops *ops,
 		  void *ctx, u64 ns);
 
-/* Read every selected descriptor twice with no intervening work. Persistent
- * counters return equal pairs; a counter that clears on read returns its
- * value followed by zero. Returns false without any read unless ready(ctx).
- * On success, *status holds the hardware bits and any read errors. */
+/* Read the config register, then every selected descriptor twice with no
+ * intervening work. Persistent counters return equal pairs; a counter that
+ * clears on read returns its value followed by zero. Returns false without
+ * any read unless ready(ctx), and false after only the config read if that
+ * read fails. On success, *config holds the config register and *status the
+ * hardware bits and any descriptor read errors. */
 bool ane_perf_pair(const struct ane_perf_ops *ops, void *ctx, u32 mask,
 		   u64 first[ANE_PERF_DESCRIPTORS],
-		   u64 second[ANE_PERF_DESCRIPTORS], u32 *status);
+		   u64 second[ANE_PERF_DESCRIPTORS], u64 *config, u32 *status);
 
 #endif /* ANE_PERF_H */

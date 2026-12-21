@@ -96,12 +96,19 @@ bool ane_perf_end(struct ane_perf_ring *ring, const struct ane_perf_ops *ops,
 
 bool ane_perf_pair(const struct ane_perf_ops *ops, void *ctx, u32 mask,
 		   u64 first[ANE_PERF_DESCRIPTORS],
-		   u64 second[ANE_PERF_DESCRIPTORS], u32 *status)
+		   u64 second[ANE_PERF_DESCRIPTORS], u64 *config, u32 *status)
 {
 	u32 bits;
 
-	if (!first || !second || !status || !ane_perf_ready(ops, ctx))
+	if (!first || !second || !config || !status || !ane_perf_ready(ops, ctx))
 		return false;
+	/* Config first: it separates a disabled block from counters that are
+	 * enabled but read zero. A failed config read stops here, before any
+	 * descriptor access; mask 0 therefore reads only config. */
+	if (!ops->read(ctx, ANE_PERF_WINDOW_BASE, config)) {
+		*status = ANE_PERF_READ_ERROR;
+		return false;
+	}
 	mask = ane_perf_mask(mask);
 	bits = ane_perf_read_mask(ops, ctx, mask, first);
 	bits |= ane_perf_read_mask(ops, ctx, mask, second);

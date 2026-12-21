@@ -239,8 +239,9 @@ b0 ANE_NE_NOMINAL_CYCLES 0
 
 The `cfg` line is the read-only config register at the window base, omitted
 if that read fails; it separates disabled counters from enabled counters that
-read zero. `perf_mask=0` performs only that config read, so it is the smallest
-possible first MMIO exposure. Apple's Start value `0x00000fff00000fff` and Stop
+read zero. Readiness is checked before any access and config is read before
+any descriptor, so `perf_mask=0` performs only that config read: the smallest
+possible first MMIO exposure. A failed config read stops the pair. Apple's Start value `0x00000fff00000fff` and Stop
 value `0x0000000000000fff` share the low `0xfff` bits; only bits 32-43 differ,
 so the low bits do not indicate enablement. The pair read holds a runtime-PM
 reference across both reads.
@@ -256,8 +257,9 @@ it at `0x26b90c000` inside the ANE's 32 MiB aperture at `0x26a000000`. The
 driver maps an optional `perf` platform resource when present (current
 kernels provide none) and never falls back to `engine`. Descriptor offsets
 stay aperture-relative and are translated into that page; the resource must
-start at the counter block (aperture offset 0x190c000) and cover at least the
-0x1000-byte window. The Linux power path does not establish
+be page-aligned, cover at least the 0x1000-byte window, stay outside the
+engine mapping, and on T8103 start exactly at the counter block derived from
+the engine resource (aperture offset 0x190c000). The Linux power path does not establish
 Apple's clock or firmware prerequisites. Whether counters count without
 Apple's Start config write is not established, so an all-zero pair is
 inconclusive rather than proof that nothing is counted. Host tests drive the

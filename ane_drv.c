@@ -852,6 +852,19 @@ static int ane_platform_probe(struct platform_device *pdev)
 			err = -EINVAL;
 			goto detach_genpd;
 		}
+		/* The H13 counter-block offset is decoded from T8103 only, so
+		 * require the exact derived address there: alignment alone
+		 * would accept a window shifted by one page. Other chips keep
+		 * the alignment, size and overlap checks. */
+		if (engine_res &&
+		    of_device_is_compatible(dev->of_node, "apple,t8103-ane") &&
+		    res->start != engine_res->start - ANE_PERF_ENGINE_APERTURE_OFFSET +
+					   ANE_PERF_WINDOW_BASE) {
+			dev_err(dev, "perf resource not at the counter block: %pR\n",
+				res);
+			err = -EINVAL;
+			goto detach_genpd;
+		}
 		ane->perf_base = devm_ioremap_resource(dev, res);
 		if (IS_ERR(ane->perf_base)) {
 			err = PTR_ERR(ane->perf_base);
