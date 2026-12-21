@@ -311,12 +311,17 @@ static bool ane_perf_ready(void *ctx)
 }
 
 /* The static M1 table selects Apple's plain 64-bit read (0x92bbd8c), not the
- * high-word-agreement helper, so mirror that. */
+ * high-word-agreement helper, so mirror that. Descriptor offsets are
+ * aperture-relative; translate them into the mapped counter window first. */
 static bool ane_perf_mmio_read(void *ctx, u32 offset, u64 *value)
 {
 	struct ane_device *ane = ctx;
+	u32 window;
 
-	*value = readq(ane->perf_base + offset);
+	if (!ane->perf_base || !value ||
+	    !ane_perf_window_offset(offset, &window))
+		return false;
+	*value = readq(ane->perf_base + window);
 	return true;
 }
 
@@ -381,22 +386,43 @@ DEFINE_SHOW_ATTRIBUTE(ane_perf);
 static int ane_perf_pair_show(struct seq_file *s, void *unused)
 {
 	struct ane_device *ane = s->private;
-	u64 first[ANE_PERF_DESCRIPTORS], second[ANE_PERF_DESCRIPTORS];
+	u64 first[ANE_PERF_DESCRIPTORS], second[ANE_PERF_DESCRIPTORS], config;
 	u32 mask, status;
+	bool ready, config_read;
+	int err;
 
 	if (!ANE_PERF_MMIO_VERIFIED) {
 		seq_puts(s, "# MMIO not verified\n");
 		return 0;
 	}
-	mutex_lock(&ane->engine_lock);
-	mask = READ_ONCE(perf_mask);
-	if (!ane_perf_pair(&ane_perf_ops, ane, mask, first, second, &status)) {
-		mutex_unlock(&ane->engine_lock);
+	if (!READ_ONCE(perf_snapshot)) {
+		seq_puts(s, "# snapshot disabled\n");
+		return 0;
+	}
+	/* Hold a runtime-PM reference for both reads: active-by-luck is not a
+	 * guarantee that the counter page stays powered and clocked. */
+	err = pm_runtime_resume_and_get(ane->dev);
+	if (err < 0) {
 		seq_puts(s, "# not ready\n");
 		return 0;
 	}
+	mutex_lock(&ane->engine_lock);
+	mask = READ_ONCE(perf_mask);
+	ready = ane_perf_pair(&ane_perf_ops, ane, mask, first, second, &status);
+	config_read = ready &&
+		ane_perf_mmio_read(ane, ANE_PERF_WINDOW_BASE, &config);
 	mutex_unlock(&ane->engine_lock);
+	pm_runtime_mark_last_busy(ane->dev);
+	pm_runtime_put_autosuspend(ane->dev);
+	if (!ready) {
+		seq_puts(s, "# not ready\n");
+		return 0;
+	}
 	seq_printf(s, "# mask=%#x status=%#x\n", mask, status);
+	/* Read-only config state: separates disabled counters from enabled
+	 * counters that read zero. Never write it without a new access review. */
+	if (config_read)
+		seq_printf(s, "cfg ANE_PERF_CONFIG %llx\n", config);
 	for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
 		if (!(mask & (1u << d)))
 			continue;
@@ -636,9 +662,13 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req)
 	}
 	rc = ane_tm_run(ane, req);
 	if (record) {
-		tm_record(ane, 'F', -1, 0, 0, rc);
+		/* End snapshot before the F marker so its timestamp stays
+		 * inside [B, F] for the telemetry join. The snapshot cost is
+		 * part of the interval only in profiling runs and is measured
+		 * by the trial's recording-off control. */
 		if (perf)
 			ane_perf_end(&ane->perf, &ane_perf_ops, ane, ktime_get_ns());
+		tm_record(ane, 'F', -1, 0, 0, rc);
 		t->active = NULL;
 	}
 	if (ane->stats_registered)

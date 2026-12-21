@@ -212,10 +212,11 @@ indicate a persistent counter, a value followed by zero a counter that clears
 on read, and two zeros are inconclusive. Samples carry an unverified status
 bit because counter width and reset behavior are unknown; deltas are only
 trustworthy after calibration clears it. The start read is taken after queue
-enqueue and before the push; the end read after the TM run returns, so a
-delta covers the submission window, not idle time. The header reports
-`captured`, `lost` (overwritten) and `head`. Values are raw: no scale, wrap or
-reset inference happens in the driver.
+enqueue and before the push; the end read after the TM run returns and before
+the F marker, so a delta covers the submission window and the sample timestamp
+stays inside [B, F]. The header reports `captured`, `lost` (overwritten) and
+`head`. Values are raw: no scale, wrap or reset inference happens in the
+driver.
 
 ```text
 # captured=1 lost=0 capacity=64 head=1
@@ -229,10 +230,15 @@ The pair file prints the two reads for each selected descriptor:
 
 ```text
 # mask=0x3ff status=0x8
+cfg ANE_PERF_CONFIG fff0000fff
 a0 ANE_NE_NOMINAL_CYCLES 0
 b0 ANE_NE_NOMINAL_CYCLES 0
 ...
 ```
+
+The `cfg` line is the read-only config register at the window base, omitted
+if that read fails; it separates disabled counters from enabled counters that
+read zero. The pair read holds a runtime-PM reference across both reads.
 
 Status bit 3 is unverified, bit 2 is a read error, and bits 0–1 are reserved
 for reset and overflow once a status source is identified.
@@ -243,10 +249,15 @@ block (config `0x190c000`, descriptors `0x190c080`–`0x190c0c8`) is outside
 the driver's 0x24000-byte engine mapping; the T8103 macOS device tree places
 it at `0x26b90c000` inside the ANE's 32 MiB aperture at `0x26a000000`. The
 driver maps an optional `perf` platform resource when present (current
-kernels provide none) and never falls back to `engine`. The Linux power path
-does not establish Apple's clock or firmware prerequisites. Host
-tests drive the ring through mock register ops only. Enabling MMIO requires a
-reviewed code change, not a module parameter.
+kernels provide none) and never falls back to `engine`. Descriptor offsets
+stay aperture-relative and are translated into that page; the resource must
+start at the counter block (aperture offset 0x190c000) and cover at least the
+0x1000-byte window. The Linux power path does not establish
+Apple's clock or firmware prerequisites. Whether counters count without
+Apple's Start config write is not established, so an all-zero pair is
+inconclusive rather than proof that nothing is counted. Host tests drive the
+ring through mock register ops only. Enabling MMIO requires a reviewed code
+change, not a module parameter.
 
 The optional `profile_submit=1` module parameter records the last submission
 in `/sys/module/ane/parameters/profile_last`, readable without sudo. It reports

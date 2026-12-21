@@ -17,6 +17,13 @@ typedef uint64_t u64;
  * inference happens here. */
 #define ANE_PERF_DESCRIPTORS 10
 
+/* Aperture offset of the H13 counter block. Descriptor offsets stay relative
+ * to the ANE aperture (as in Apple's table); the "perf" platform resource
+ * maps this page, so every access is translated by ane_perf_window_offset()
+ * and a read never runs past the mapping. */
+#define ANE_PERF_WINDOW_BASE 0x190c000u
+#define ANE_PERF_WINDOW_SIZE 0x1000u
+
 enum ane_perf_status {
 	ANE_PERF_RESET = 1u << 0,
 	ANE_PERF_OVERFLOW = 1u << 1,
@@ -34,6 +41,11 @@ struct ane_perf_desc {
 /* ANEH13_PerfCtr entries in descriptor-table order: name and register
  * offset. Shared by the driver dump and the host tests. */
 extern const struct ane_perf_desc ane_perf_descriptors[ANE_PERF_DESCRIPTORS];
+
+/* Translate an aperture-relative register offset into the mapped counter
+ * window. False for a NULL output, an offset below the window, a misaligned
+ * offset or a 64-bit read that would cross the window end. */
+bool ane_perf_window_offset(u32 aperture_offset, u32 *window_offset);
 
 struct ane_perf_ops {
 	/* True only inside the verified powered window with all flags set. */

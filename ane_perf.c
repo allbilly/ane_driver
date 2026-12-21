@@ -17,6 +17,20 @@ const struct ane_perf_desc ane_perf_descriptors[ANE_PERF_DESCRIPTORS] = {
 	{ "ANE_DPE_ENERGY", 0x190c0c8 },
 };
 
+bool ane_perf_window_offset(u32 aperture_offset, u32 *window_offset)
+{
+	u32 offset;
+
+	if (!window_offset || aperture_offset < ANE_PERF_WINDOW_BASE ||
+	    aperture_offset % sizeof(u64))
+		return false;
+	offset = aperture_offset - ANE_PERF_WINDOW_BASE;
+	if (offset > ANE_PERF_WINDOW_SIZE - sizeof(u64))
+		return false;
+	*window_offset = offset;
+	return true;
+}
+
 static u32 ane_perf_mask(u32 mask)
 {
 	return mask & ((1u << ANE_PERF_DESCRIPTORS) - 1);

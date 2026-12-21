@@ -22,8 +22,11 @@ static bool fake_ready(void *ctx)
 static bool fake_read(void *ctx, u32 offset, u64 *value)
 {
 	struct fake *f = ctx;
+	u32 window;
 	int index = -1;
 
+	assert(ane_perf_window_offset(offset, &window));
+	assert(window == offset - ANE_PERF_WINDOW_BASE);
 	for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++)
 		if (ane_perf_descriptors[d].offset == offset)
 			index = d;
@@ -70,6 +73,38 @@ static void test_descriptor_table(void)
 	assert(ane_perf_descriptors[6].offset == 0x190c090);
 }
 
+static void test_window_offsets(void)
+{
+	u64 regs[ANE_PERF_WINDOW_SIZE / sizeof(u64)] = {};
+	u32 window;
+
+	/* The config register is the first word of the mapped page. */
+	assert(ane_perf_window_offset(ANE_PERF_WINDOW_BASE, &window));
+	assert(window == 0);
+	/* Every descriptor lands on its own in-window word. */
+	for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
+		assert(ane_perf_window_offset(ane_perf_descriptors[d].offset,
+					      &window));
+		assert(window == ane_perf_descriptors[d].offset -
+				 ANE_PERF_WINDOW_BASE);
+		assert(window + sizeof(u64) <= ANE_PERF_WINDOW_SIZE);
+		assert(regs[window / sizeof(u64)] == 0);
+		regs[window / sizeof(u64)] = 0x1000 + d;
+	}
+	for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++) {
+		assert(ane_perf_window_offset(ane_perf_descriptors[d].offset,
+					      &window));
+		assert(regs[window / sizeof(u64)] == (u64)(0x1000 + d));
+	}
+	/* Below the window, misaligned and crossing the end are rejected. */
+	assert(!ane_perf_window_offset(ANE_PERF_WINDOW_BASE - sizeof(u64),
+				       &window));
+	assert(!ane_perf_window_offset(ANE_PERF_WINDOW_BASE + 4, &window));
+	assert(!ane_perf_window_offset(ANE_PERF_WINDOW_BASE +
+				       ANE_PERF_WINDOW_SIZE - 4, &window));
+	assert(!ane_perf_window_offset(ANE_PERF_WINDOW_BASE, NULL));
+}
+
 int main(void)
 {
 	struct ane_perf_sample slots[2];
@@ -79,6 +114,7 @@ int main(void)
 	u32 status;
 
 	test_descriptor_table();
+	test_window_offsets();
 	for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++)
 		fake.counters[d] = 0x100 + d;
 

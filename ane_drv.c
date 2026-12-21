@@ -825,14 +825,23 @@ static int ane_platform_probe(struct platform_device *pdev)
 	}
 
 	/* Optional counter window. Absent on current kernels, so the gated
-	 * collector stays inert; never fall back to ane->engine. */
+	 * collector stays inert; never fall back to ane->engine. The resource
+	 * must cover the whole counter page: descriptor offsets are translated
+	 * into it, so a short mapping would turn a valid offset into an
+	 * out-of-bounds read. */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "perf");
 	if (res) {
+		if (resource_size(res) < ANE_PERF_WINDOW_SIZE) {
+			dev_err(dev, "perf resource too small: %pR\n", res);
+			err = -EINVAL;
+			goto detach_genpd;
+		}
 		ane->perf_base = devm_ioremap_resource(dev, res);
 		if (IS_ERR(ane->perf_base)) {
 			err = PTR_ERR(ane->perf_base);
 			goto detach_genpd;
 		}
+		dev_info(dev, "perf counter window: %pR\n", res);
 	}
 
 	ane->dart1 = devm_platform_ioremap_resource_byname(pdev, "dart1");
