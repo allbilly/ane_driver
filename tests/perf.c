@@ -15,7 +15,7 @@ struct fake {
 	u64 config;
 	unsigned int reads;
 	unsigned int config_reads;
-	unsigned int order[64];
+	unsigned int order[256];
 	unsigned int order_len;
 };
 
@@ -32,7 +32,7 @@ static bool fake_read(void *ctx, u32 offset, u64 *value)
 
 	assert(ane_perf_window_offset(offset, &window));
 	assert(window == offset - ANE_PERF_WINDOW_BASE);
-	assert(f->order_len < 64);
+	assert(f->order_len < 256);
 	for (int d = 0; d < ANE_PERF_DESCRIPTORS; d++)
 		if (ane_perf_descriptors[d].offset == offset)
 			index = d;
