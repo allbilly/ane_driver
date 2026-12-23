@@ -13,15 +13,19 @@
 
 #include "ane_dart.h"
 
-static int ane_dart_invalidate_bank(struct ane_device *ane, void __iomem *regs,
+static void ane_dart_start_invalidate(void __iomem *regs)
+{
+	writel(0x1, regs + DART_T8020_STREAM_SELECT);
+	writel(DART_T8020_STREAM_COMMAND_INVALIDATE,
+	       regs + DART_T8020_STREAM_COMMAND);
+}
+
+static int ane_dart_wait_invalidate(struct ane_device *ane, void __iomem *regs,
 				    int bank)
 {
 	u32 cmd;
 	int ret;
 
-	writel(0x1, regs + DART_T8020_STREAM_SELECT);
-	writel(DART_T8020_STREAM_COMMAND_INVALIDATE,
-	       regs + DART_T8020_STREAM_COMMAND);
 	ret = readl_poll_timeout_atomic(regs + DART_T8020_STREAM_COMMAND, cmd,
 					!(cmd & DART_T8020_STREAM_COMMAND_BUSY),
 					1, 100);
@@ -34,9 +38,14 @@ static int ane_dart_invalidate_bank(struct ane_device *ane, void __iomem *regs,
 void ane_dart_invalidate_all_locked(struct ane_device *ane)
 {
 	lockdep_assert_held(&ane->iommu_lock);
+	/* Independent banks share page tables. Start both invalidations
+	 * before the synchronous primary flush, then check both completions.
+	 */
+	ane_dart_start_invalidate(ane->dart1);
+	ane_dart_start_invalidate(ane->dart2);
 	iommu_flush_iotlb_all(ane->domain);
-	ane_dart_invalidate_bank(ane, ane->dart1, 1);
-	ane_dart_invalidate_bank(ane, ane->dart2, 2);
+	ane_dart_wait_invalidate(ane, ane->dart1, 1);
+	ane_dart_wait_invalidate(ane, ane->dart2, 2);
 }
 
 void ane_dart_invalidate_all(struct ane_device *ane)

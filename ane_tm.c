@@ -18,6 +18,9 @@
 #include "ane_tm.h"
 
 static bool profile_submit;
+static bool reuse_bars;
+module_param(reuse_bars, bool, 0644);
+MODULE_PARM_DESC(reuse_bars, "Skip unchanged queue BAR writes between successful jobs");
 static bool stats;
 module_param(stats, bool, 0444);
 MODULE_PARM_DESC(stats, "Publish host submit-to-completion time and jobs for Coreglass");
@@ -28,26 +31,29 @@ module_param(profile_submit, bool, 0644);
 MODULE_PARM_DESC(profile_submit, "Expose submission stage wall times and drained IRQ event counts");
 
 static unsigned int poll_sleep_us = 1;
+static unsigned int poll_spin_us;
 
-static int poll_sleep_us_set(const char *value, const struct kernel_param *param)
+static int poll_interval_set(const char *value, const struct kernel_param *param)
 {
 	unsigned int interval;
 	int err = kstrtouint(value, 0, &interval);
 
 	if (err)
 		return err;
-	if (interval > 1000)
+	if (interval > (param->arg == &poll_spin_us ? 100 : 1000))
 		return -ERANGE;
 	WRITE_ONCE(*(unsigned int *)param->arg, interval);
 	return 0;
 }
 
-static const struct kernel_param_ops poll_sleep_us_ops = {
-	.set = poll_sleep_us_set,
+static const struct kernel_param_ops poll_interval_ops = {
+	.set = poll_interval_set,
 	.get = param_get_uint,
 };
-module_param_cb(poll_sleep_us, &poll_sleep_us_ops, &poll_sleep_us, 0644);
+module_param_cb(poll_sleep_us, &poll_interval_ops, &poll_sleep_us, 0644);
 MODULE_PARM_DESC(poll_sleep_us, "Completion poll sleep in microseconds (0 busy polls, 1 default, max 1000)");
+module_param_cb(poll_spin_us, &poll_interval_ops, &poll_spin_us, 0644);
+MODULE_PARM_DESC(poll_spin_us, "Initial busy poll budget before sleeping (microseconds, default 0, max 100)");
 
 static bool perf_snapshot;
 module_param(perf_snapshot, bool, 0600);
@@ -77,13 +83,19 @@ MODULE_PARM_DESC(perf_mask, "Descriptor bitmask for counter snapshots (default a
 
 static DEFINE_MUTEX(profile_lock);
 static char profile_last[384] = "no submissions profiled\n";
+static char profile_setup_last[384] = "no submissions profiled\n";
+
+bool ane_tm_profiling(void)
+{
+	return READ_ONCE(profile_submit);
+}
 
 static int profile_last_get(char *buffer, const struct kernel_param *param)
 {
 	int length;
 
 	mutex_lock(&profile_lock);
-	length = scnprintf(buffer, sizeof(profile_last), "%s", profile_last);
+	length = scnprintf(buffer, sizeof(profile_last), "%s", (char *)param->arg);
 	mutex_unlock(&profile_lock);
 	return length;
 }
@@ -91,7 +103,9 @@ static int profile_last_get(char *buffer, const struct kernel_param *param)
 static const struct kernel_param_ops profile_last_ops = {
 	.get = profile_last_get,
 };
-module_param_cb(profile_last, &profile_last_ops, NULL, 0444);
+module_param_cb(profile_last, &profile_last_ops, profile_last, 0444);
+module_param_cb(profile_setup_last, &profile_last_ops, profile_setup_last, 0444);
+MODULE_PARM_DESC(profile_setup_last, "Last profiled submission: lookup, engine lock and DART wall times");
 MODULE_PARM_DESC(profile_last, "Last profiled submission: stage nanoseconds, IRQ counts and result");
 
 #define ANE_TQ_COUNT 8
@@ -146,6 +160,7 @@ static const int TQ_PRTY_TABLE[ANE_TQ_COUNT] = { 0x1, 0x2, 0x3,	 0x4,
 
 void ane_tm_enable(struct ane_device *ane)
 {
+	ane->bars_valid = false;
 	tm_write32(ane, TM_TQ_EN, tm_read32(ane, TM_TQ_EN) | 0x1000);
 
 	for (int qid = 0; qid < ANE_TQ_COUNT; qid++)
@@ -165,16 +180,26 @@ void ane_tm_disable(struct ane_device *ane)
 int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req)
 {
 	int qid = req->qid;
+	bool reuse = READ_ONCE(reuse_bars);
+	bool cached = reuse && ane->bars_valid && ane->bars_qid == qid;
 	u64 start = 0;
 
-	req->profile_submit = READ_ONCE(profile_submit);
+	lockdep_assert_held(&ane->engine_lock);
+	ane->bars_valid = false;
 	if (req->profile_submit)
 		start = ktime_get_ns();
 
 	tq_write32(ane, TQ_STATUS(qid), 0x1);
 
-	for (int bdx = 0; bdx < ANE_TILE_COUNT; bdx++)
-		tq_write32(ane, TQ_BAR1(qid, bdx), req->bar[bdx]);
+	for (int bdx = 0; bdx < ANE_TILE_COUNT; bdx++) {
+		if (!cached || ane->bars[bdx] != req->bar[bdx])
+			tq_write32(ane, TQ_BAR1(qid, bdx), req->bar[bdx]);
+	}
+	if (reuse) {
+		memcpy(ane->bars, req->bar, sizeof(ane->bars));
+		ane->bars_qid = qid;
+		ane->bars_valid = true;
+	}
 
 	tq_write32(ane, TQ_SIZE1(qid), ((req->td_size >> 2) - 1) << 0x10);
 	tq_write32(ane, TQ_ADDR1(qid), req->btsp_iova);
@@ -540,6 +565,7 @@ static int ane_tm_run(struct ane_device *ane, struct ane_request *req)
 	int fault_bank = -1;
 	bool faulted = false;
 	unsigned int sleep_us = READ_ONCE(poll_sleep_us);
+	unsigned int spin_us = READ_ONCE(poll_spin_us);
 	u64 start = 0, pushed = 0, idle = 0, drained = 0, released;
 	ktime_t deadline = ktime_add_ms(ktime_get(), 1000);
 	int err, status;
@@ -570,15 +596,33 @@ static int ane_tm_run(struct ane_device *ane, struct ane_request *req)
 	if (req->profile_submit)
 		pushed = ktime_get_ns();
 
+	/* Spend the spin budget only once, including on a DART fault retry.
+	 * Keep the same completion matcher, timeout and post-poll fault checks.
+	 */
 	for (;;) {
 		if (ktime_compare(ktime_get(), deadline) >= 0) {
 			err = -ETIMEDOUT;
 			break;
 		}
-		err = read_poll_timeout(ane_tm_poll_step, status,
-					status != 0 || ktime_compare(ktime_get(), deadline) >= 0,
-					sleep_us, 1000000, false,
-					ane, req, &finished, counts, last_info);
+		status = 0;
+		if (sleep_us && spin_us) {
+			ktime_t until = ktime_add_us(ktime_get(), spin_us);
+
+			spin_us = 0;
+			do {
+				status = ane_tm_poll_step(ane, req, &finished, counts, last_info);
+				if (status)
+					break;
+				cpu_relax();
+			} while (ktime_before(ktime_get(), until) &&
+				 ktime_before(ktime_get(), deadline) && !need_resched());
+		}
+		err = 0;
+		if (!status)
+			err = read_poll_timeout(ane_tm_poll_step, status,
+						status != 0 || ktime_compare(ktime_get(), deadline) >= 0,
+						sleep_us, 1000000, false,
+						ane, req, &finished, counts, last_info);
 		if (!err && status < 0)
 			err = status;
 		if (!err && !status)
@@ -636,6 +680,9 @@ static int ane_tm_run(struct ane_device *ane, struct ane_request *req)
 	if (req->profile_submit) {
 		released = ktime_get_ns();
 		mutex_lock(&profile_lock);
+		scnprintf(profile_setup_last, sizeof(profile_setup_last),
+			  "lookup_ns=%llu lock_ns=%llu confine_ns=%llu\n",
+			  req->lookup_ns, req->lock_ns, req->confine_ns);
 		scnprintf(profile_last, sizeof(profile_last),
 			  "tasks=%u poll_sleep_us=%u enqueue_ns=%llu push_ns=%llu wait_ns=%llu irq_ns=%llu release_ns=%llu irq0=%u irq1=%u result=%d\n",
 			  req->td_count, sleep_us, req->enqueue_ns, pushed - start,

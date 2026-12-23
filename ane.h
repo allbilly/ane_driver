@@ -60,6 +60,9 @@ struct ane_device {
 
 	struct mutex iommu_lock;
 	struct mutex engine_lock;
+	bool bars_valid;
+	int bars_qid;
+	u32 bars[ANE_TILE_COUNT];
 	struct ane_timeline *timeline;
 	struct dentry *timeline_file;
 	struct ane_perf_ring perf;
@@ -89,6 +92,7 @@ struct ane_request {
 	u32 btsp_iova;
 	u32 bar[ANE_TILE_COUNT];
 	bool profile_submit;
+	u64 lookup_ns, lock_ns, confine_ns;
 	u64 enqueue_ns;
 };
 

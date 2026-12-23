@@ -201,7 +201,12 @@ an invalid hardware event count (`info`), F records the return code. Only
 E/S carry raw 32-bit TM ticks. Drain order depends on line polling. Tick
 units, reset behavior and relation to internal engine activity are unknown.
 Reading a snapshot takes the engine lock; avoid sampling during benchmarks.
-The original `profile_last` format is unchanged.
+The original `profile_last` format is unchanged. With `profile_submit=1`,
+`/sys/module/ane/parameters/profile_setup_last` also reports buffer lookup,
+validation and BAR setup (`lookup_ns`), engine mutex acquisition (`lock_ns`),
+and locked device checks plus per-job DART confinement (`confine_ns`).
+Both snapshots update on successful completion. Read them with exclusive
+device access between submissions; separate reads are not atomic as a pair.
 
 The optional `perf_snapshot=1` parameter (with `profile_submit=1` and
 `profile_events=1`) snapshots raw H13 counters per traced submission in
@@ -290,7 +295,25 @@ argument passed to the existing completion poll. It defaults to the original
 1 microsecond, accepts 0 for busy polling, and rejects values above 1,000.
 The one-second submission timeout is unchanged. Updating this parameter
 normally requires root; keep it at 1 outside an explicit experiment. The new
-control is build checked; interval comparisons still need hardware validation.
+control was tested on M1 with SmolLM2-135M F16.
+
+`poll_spin_us` optionally spends up to 100 microseconds polling before
+sleeping (default 0). It stops early on completion, fault or `need_resched()`.
+The budget applies once per submission, including DART recovery. It has no
+effect with `poll_sleep_us=0`. Unlike Rocket's IRQ completion flag, polling
+here reads MMIO and acknowledges TM events. Measure CPU cost as well as
+latency. Start with 0, 25, 50 and 100 on an isolated host and restore 0.
+The initial comparison measured 86.12, 86.12, 86.56 and 86.46 tok/s
+respectively; continuous polling measured 86.31. Leave spin disabled.
+
+`reuse_bars=1` skips writes to unchanged task queue buffer addresses
+(default off). The first job, a queue change, resume or failed execution
+forces a full rewrite. Only register values are cached. Per-job buffer
+lookup and DART confinement still run. Secondary DART invalidations now
+start before the primary flush and both completions are polled before
+return. On M1 the 576×576 projection's sampled enqueue time fell from
+6.71 to 0.71 µs with BAR reuse and confinement from 7.04 to 5.00 µs
+with overlapping invalidations. These are individual stage snapshots.
 
 GEM buffers are mapped cacheable (`MT_NORMAL`) by default with `IOMMU_CACHE`
 and batched per-job DART TLB invalidations, since T8103 DART DMA is hardware

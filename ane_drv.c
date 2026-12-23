@@ -488,6 +488,7 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	struct ane_bo *btsp = NULL;
 	struct ane_bo *job[ANE_TILE_COUNT + 1];
 	struct ane_request req;
+	u64 start = 0, locking = 0, locked = 0;
 	int njob = 0;
 	int err = -EINVAL;
 
@@ -510,6 +511,9 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	req.nid = ANE_FIFO_NID;
 	req.td_size = args->td_size;
 	req.td_count = args->td_count;
+	req.profile_submit = ane_tm_profiling();
+	if (req.profile_submit)
+		start = ktime_get_ns();
 
 	for (int bdx = 0; bdx < ANE_TILE_COUNT; bdx++) {
 		if (args->handles[bdx]) {
@@ -541,7 +545,11 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			job[njob++] = buffers[bdx];
 	job[njob++] = btsp;
 
+	if (req.profile_submit)
+		locking = ktime_get_ns();
 	mutex_lock(&ane->engine_lock);
+	if (req.profile_submit)
+		locked = ktime_get_ns();
 	if (ane->removed) {
 		err = -ENODEV;
 		goto unlock;
@@ -553,6 +561,11 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	}
 
 	err = ane_dart_confine(ane, job, njob);
+	if (req.profile_submit) {
+		req.lookup_ns = locking - start;
+		req.lock_ns = locked - locking;
+		req.confine_ns = ktime_get_ns() - locked;
+	}
 	if (err) {
 		dev_err_ratelimited(ane->dev, "job buffers not mapped: %d\n",
 				    err);
@@ -564,6 +577,8 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		goto unlock;
 
 	err = ane_tm_execute(ane, &req);
+	if (err)
+		ane->bars_valid = false;
 
 unlock:
 	mutex_unlock(&ane->engine_lock);
