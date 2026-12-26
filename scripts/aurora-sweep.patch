@@ -1,0 +1,87 @@
+--- a/drivers/accel/ane/ane.h
++++ b/drivers/accel/ane/ane.h
+@@ -109,6 +109,8 @@
+ 	 */
+ 	struct list_head mapped_list;
+ 	u64 job_seq;
++	/* Under engine_lock: nonzero only for a single-owner mapped_list. */
++	u64 mapped_client;
+ 
+ 	/*
+ 	 * Wedge-preserved BO ranges, tied to their still-inserted drm_mm
+--- a/drivers/accel/ane/ane_drv.c
++++ b/drivers/accel/ane/ane_drv.c
+@@ -81,6 +81,10 @@
+ MODULE_PARM_DESC(autosuspend_ms,
+ 		 "Power the ANE off this many ms after its last use (default 1500; 0 = keep it powered while the driver is bound)");
+ 
++static bool skip_sweep = true;
++module_param(skip_sweep, bool, 0644);
++MODULE_PARM_DESC(skip_sweep, "Skip the mapped BO scan for repeated single-owner jobs");
++
+ /*
+  * 1 (default): a buffer object goes into the DART (at the first SUBMIT
+  * that names it, see ane_dart_confine()) with one iommu_map_sg(), so
+@@ -411,23 +415,35 @@
+ 			    struct ane_bo **job, int count)
+ {
+ 	struct ane_bo *bo, *tmp;
++	u64 owner = READ_ONCE(skip_sweep) ? client_id : 0;
+ 	u64 seq;
+ 	int err;
+ 
+ 	lockdep_assert_held(&ane->engine_lock);
+-	seq = ++ane->job_seq;
+-	for (int i = 0; i < count; i++)
+-		job[i]->job_seq = seq;
+-
+-	list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
+-		if (!ane_bo_stays_mapped(bo, seq, client_id))
+-			ane_bo_dart_unmap(ane, bo);
+-
++	/* Only this function adds mappings. Freeing a BO can only shrink
++	 * the set. A shared BO requires the usual per-job confinement.
++	 */
++	for (int i = 0; owner && i < count; i++)
++		if (job[i]->client_id != owner)
++			owner = 0;
++
++	if (!owner || owner != ane->mapped_client) {
++		seq = ++ane->job_seq;
++		for (int i = 0; i < count; i++)
++			job[i]->job_seq = seq;
++
++		list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
++			if (!ane_bo_stays_mapped(bo, seq, client_id))
++				ane_bo_dart_unmap(ane, bo);
++	}
++
++	ane->mapped_client = 0;
+ 	for (int i = 0; i < count; i++) {
+ 		err = ane_bo_dart_map(ane, job[i]);
+ 		if (err)
+ 			return err;
+ 	}
++	ane->mapped_client = owner;
+ 	return 0;
+ }
+ 
+@@ -926,6 +942,8 @@
+ 				   err ? (u32)err : 0, ane_last_tmst);
+ 
+ unlock:
++	if (err)
++		ane->mapped_client = 0;
+ 	mutex_unlock(&ane->engine_lock);
+ put:
+ 	drm_gem_object_put(btsp);
+--- a/drivers/accel/ane/ane_tm.c
++++ b/drivers/accel/ane/ane_tm.c
+@@ -191,6 +191,7 @@
+ 	char reg[24];
+ 
+ 	ane->bars_valid = false;
++	ane->mapped_client = 0;
+ 	ane->bars_t8103 = of_device_is_compatible(ane->dev->of_node, "apple,t8103-ane");
+ 	val |= 0x1000;
+ 	if (rec)

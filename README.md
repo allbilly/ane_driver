@@ -40,8 +40,12 @@ at 1 µs. `combined` still means boost plus retention.
 Both experimental M1 builds apply `scripts/*-poll.patch` followed by
 `scripts/*-bars.patch`. The first adds one initial spin window of up to
 20 µs per job. The second skips unchanged queue BAR1 writes on T8103.
-Stock and patched modules use their respective upstream mapping and CPU
-boost policies. Neither patch changes DMA permissions or buffer lifetimes.
+Aurora additionally applies `scripts/aurora-sweep.patch`. Its default
+`skip_sweep=1` skips job tagging and the mapped-list scan only for repeated
+jobs owned entirely by the cached DRM client. Client switches, mixed
+ownership and disabled caching use Aurora's original scan. Submit errors
+and task manager enable clear the cached owner. The mapping policy,
+DMA permissions, buffer lifetimes and default CPU boost are unchanged.
 
 | A/B test | A: stock | B: patched | Tested source base |
 | --- | --- | --- | --- |
@@ -61,6 +65,7 @@ With the prepared sibling source trees, build and test from `~/ane_driver`:
 ```bash
 bash scripts/build_matrix.sh --offline
 python3 tests/matrix_bars.py
+python3 tests/aurora_sweep.py
 ```
 
 `--offline` preserves the local source revisions. Without it, the build
@@ -85,7 +90,7 @@ The runner checks linked and dynamic MUL_MAT correctness once per arm,
 then measures forced TG128 in balanced, shuffled AB/BA pairs. Each trial
 includes a small matmul check and a discarded warm-up. Results go under
 `~/.local/state/freeane/matrix/`. The comparison measures both patches
-together. Recheck PP512, suspend/resume and fault recovery separately.
+together, including the sweep optimization for current Aurora builds.
 
 On the local `ane_driver` build `5fcb4f6c`, `retain-both` measured 81.90
 versus 95.92 tokens/s (arm medians), with a median paired change of
@@ -104,10 +109,12 @@ FreeANE `00fb5817` with local T8103 ABI 1 discovery, kernel `7.3.8+`.
 
 ### Hardware qualification
 
-The loaded `430f0254` baseline completed 700,203 two-client matmuls in a
-120-second stress run, three runtime resume checks, both 116-case suites,
-and an exact eight-token SmolLM2 completion. The optimized profiles need
-their own qualification. From an idle three-DART boot:
+The six profiles in `20261226-150239-e5exz8la` passed two-client stress,
+three runtime resumes each, IOVA reuse, SET domain checks, both 116-case
+suites and exact eight-token completion. Aurora `26bea69d` in that run
+predates sweep skipping. It measured 93.86 vs 96.34 tok/s for optimized
+local in a separate paired test (+2.63% for local, 20/20). The new Aurora
+build `1309f632` awaits hardware qualification. From an idle three-DART boot:
 
 ```bash
 cd ~/ane_driver
@@ -135,6 +142,9 @@ Runtime suspend alone does not prove physical power gating.
 * `omarchy-bars`, `aurora-bars`: stock vs BAR-only control, built from
   stock plus the BAR patch in temporary build directories.
 * `omarchy-spin`, `aurora-spin`: BAR-only control vs adding polling.
+  Aurora sweep skipping is disabled for this comparison.
+* `aurora-sweep`: same patched binary, `skip_sweep=0` vs `1`.
+* `aurora-boost-off`: sweep enabled, `boost_idle_ms=100` vs `0`.
 * `omarchy-vs-local`, `aurora-vs-local`: patched upstream vs optimized
   local settings. These compare whole configurations.
 

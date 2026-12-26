@@ -17,6 +17,7 @@ opatch = scripts / "omarchy-poll.patch"
 apatch = scripts / "aurora-poll.patch"
 obar = scripts / "omarchy-bars.patch"
 abar = scripts / "aurora-bars.patch"
+asweep = scripts / "aurora-sweep.patch"
 
 
 def git(repo, *args):
@@ -28,8 +29,12 @@ def download(url):
 
 
 def verify_pair(base, other, folder, poll, bars, revision=None):
-    """Reconstruct both patch stages. Only upgrade an exact polling-only tree."""
+    """Upgrade only exact prefixes of the known patch series."""
     paths = [Path(folder) / name for name in ("ane.h", "ane_tm.c")]
+    stages = [poll, bars]
+    if bars == abar:
+        paths.append(Path(folder) / "ane_drv.c")
+        stages.append(asweep)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / folder).mkdir(parents=True)
@@ -37,16 +42,18 @@ def verify_pair(base, other, folder, poll, bars, revision=None):
             data = ((base / path).read_bytes() if revision is None else
                     sp.check_output(["git", "-C", base, "show", f"{revision}:{path}"]))
             (root / path).write_bytes(data)
-        git(root, "apply", poll)
-        previous = [(root / p).read_bytes() for p in paths]
-        git(root, "apply", bars)
+        actual = [(other / p).read_bytes() for p in paths] if other else None
+        remaining = None
+        for i, stage in enumerate(stages):
+            git(root, "apply", stage)
+            if actual == [(root / p).read_bytes() for p in paths]:
+                remaining = stages[i+1:]
         if other is None:
             return
-        actual = [(other / p).read_bytes() for p in paths]
-        if actual == previous:
-            git(other, "apply", bars)
-        elif actual != [(root / p).read_bytes() for p in paths]:
+        if remaining is None:
             raise SystemExit(f"Unexpected edits in {other}; refusing to overwrite")
+        for stage in remaining:
+            git(other, "apply", stage)
 
 
 def refresh_aurora(sha):
@@ -69,6 +76,7 @@ def refresh_aurora(sha):
         shutil.copytree(new, other)
         git(other, "apply", apatch)
         git(other, "apply", abar)
+        git(other, "apply", asweep)
         backup = Path(tempfile.mkdtemp(prefix="aurora-previous-", dir=home))
         print("Previous Aurora pair:", backup, flush=True)
         for old, fresh in [(aurora, new), (aurora_p, other)]:

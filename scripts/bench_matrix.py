@@ -268,6 +268,8 @@ for family, (stock, patched) in upstream_tests.items():
     comparisons[family + "-bars"] = (family + "-stock", family + "-bars")
     comparisons[family + "-spin"] = (family + "-bars", family + "-patched")
     comparisons[family + "-vs-local"] = (family + "-patched", "ane_driver")
+comparisons["aurora-sweep"] = ("aurora-patched", "aurora-patched")
+comparisons["aurora-boost-off"] = ("aurora-patched", "aurora-patched")
 
 
 def control_path(family):
@@ -282,12 +284,18 @@ def ab_design(name):
     if name == "spin":
         return (), None
     keys = comparisons[name]
-    def config(key):
+    def config(key, arm):
         if key == "ane_driver":
             return driver_tests["total"][1]
         family, variant = key.split("-")
-        return upstream_tests[family][int(variant != "stock")]
-    return keys, tuple(map(config, keys))
+        settings = upstream_tests[family][int(variant != "stock")].copy()
+        if key == "aurora-patched":
+            settings["skip_sweep"] = "N" if name == "aurora-spin" or (
+                name == "aurora-sweep" and arm == "A") else "Y"
+            if name == "aurora-boost-off":
+                settings["boost_idle_ms"] = "100" if arm == "A" else "0"
+        return settings
+    return keys, tuple(map(config, keys, "AB"))
 
 
 def paired_test(args, run, plan, initial, alias):
@@ -327,7 +335,7 @@ def paired_test(args, run, plan, initial, alias):
                     if inspect(path, alias) != bid:
                         raise RuntimeError("module changed during trial")
                     options = []
-                    if key == "ane_driver":
+                    if key in ("ane_driver", "aurora-patched"):
                         options = [f"{k}={v}" for k, v in expected.items()]
                     unload()
                     load(path, bid, options)

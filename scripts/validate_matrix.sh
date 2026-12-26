@@ -4,7 +4,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 matrix=(python3 "$here/bench_matrix.py")
 tests=(total bars-spin omarchy-bars aurora-bars omarchy-spin aurora-spin
-       omarchy-vs-local aurora-vs-local)
+       aurora-sweep aurora-boost-off omarchy-vs-local aurora-vs-local)
 [[ $# == 1 && ( $1 == --run || $1 == --check ) ]] || {
     echo 'usage: bash scripts/validate_matrix.sh --check|--run' >&2
     exit 2
