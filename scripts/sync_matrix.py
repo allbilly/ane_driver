@@ -1,0 +1,104 @@
+"""Refresh both source pairs before building. Never reset a user's Git changes."""
+import argparse
+import concurrent.futures
+import json
+from pathlib import Path
+import shutil
+import subprocess as sp
+import tempfile
+
+home = Path.home()
+scripts = Path(__file__).resolve().parent
+stock = home / "omarchy-ane"
+patched = home / "omarchy-ane-patched"
+aurora = home / "aurora"
+aurora_p = home / "aurora-patched"
+opatch = scripts / "omarchy-poll.patch"
+apatch = scripts / "aurora-poll.patch"
+
+
+def git(repo, *args):
+    return sp.check_output(["git", "-C", repo, *args], text=True).strip()
+
+
+def download(url):
+    return sp.check_output(["curl", "-fsSL", "--max-time", "60", "--retry", "2", url])
+
+
+def refresh_aurora(sha):
+    # Keep the previous trees, including binaries and any local edits.
+    with tempfile.TemporaryDirectory(dir=home) as tmp:
+        new = Path(tmp) / "stock"
+        other = Path(tmp) / "patched"
+        files = ["drivers/accel/ane/" + f for f in
+                 "Makefile ane.h ane_tm.h ane_drv.c ane_tm.c ane_dart.c ane_perf.c ane_boost.c ane_pm.h ane_stats.h ane_mem.h".split()]
+        files += ["include/uapi/drm/ane_accel.h", "include/linux/soc/apple/pmp-report.h"]
+
+        def fetch(name):
+            path = new / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(download(f"https://raw.githubusercontent.com/aurora-silicon/linux/{sha}/{name}"))
+
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            list(pool.map(fetch, files))
+        (new / "REVISION").write_text(sha + "\n")
+        shutil.copytree(new, other)
+        git(other, "apply", apatch)
+        backup = Path(tempfile.mkdtemp(prefix="aurora-previous-", dir=home))
+        print("Previous Aurora pair:", backup, flush=True)
+        for old, fresh in [(aurora, new), (aurora_p, other)]:
+            old.rename(backup / old.name)
+            fresh.rename(old)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true", help="use local revisions")
+    mode.add_argument("--check", action="store_true", help="report stale sources without updating or building")
+    args = parser.parse_args()
+    current = git(stock, "rev-parse", "HEAD")
+    old = (aurora / "REVISION").read_text().strip()
+    if any((tree / ".git").exists() or tree.is_symlink() for tree in (aurora, aurora_p)):
+        raise SystemExit("Expected extracted Aurora sources, not checkouts or links")
+    if old != (aurora_p / "REVISION").read_text().strip():
+        raise SystemExit("Aurora revisions differ")
+    if git(stock, "branch", "--show-current") != "main" or git(stock, "status", "--porcelain"):
+        raise SystemExit("Omarchy stock must be clean and on main")
+    if git(patched, "branch", "--show-current") or git(patched, "rev-parse", "HEAD") != current:
+        raise SystemExit("Expected detached Omarchy worktree at stock HEAD")
+    target, remote = current, old
+    if not args.offline:
+        git(stock, "fetch", "origin", "main")
+        target = git(stock, "rev-parse", "FETCH_HEAD")
+        git(stock, "merge-base", "--is-ancestor", current, target)
+        remote = json.loads(download("https://api.github.com/repos/aurora-silicon/linux/commits/HEAD"))["sha"]
+    print(f"Omarchy {current} -> {target}\nAurora  {old} -> {remote}", flush=True)
+    if args.check:
+        raise SystemExit(int(current != target or old != remote))
+    if current != target:
+        # Reconstruct the expected diff at this base before touching the worktree.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = "ane/src/ane_tm.c"
+            for sha in (current, target):
+                source = Path(tmp) / path
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(sp.check_output(["git", "-C", stock, "show", f"{sha}:{path}"]))
+                git(tmp, "apply", opatch)
+                if sha == current and source.read_bytes() != (patched / path).read_bytes():
+                    raise SystemExit("Local polling patch changed; refusing to overwrite")
+        if (git(patched, "diff", "--name-only") != path or git(patched, "diff", "--cached", "--name-only")
+                or git(patched, "ls-files", "--others", "--exclude-standard")):
+            raise SystemExit("Unexpected Omarchy worktree changes")
+        git(patched, "apply", "-R", opatch)
+        try:
+            git(patched, "switch", "--detach", target)
+            git(stock, "merge", "--ff-only", target)
+        finally:
+            git(patched, "apply", opatch)
+    if old != remote:
+        refresh_aurora(remote)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,39 @@
+diff --git a/ane/src/ane_tm.c b/ane/src/ane_tm.c
+index 7a405434..a65df313 100644
+--- a/ane/src/ane_tm.c
++++ b/ane/src/ane_tm.c
+@@ -304,6 +304,7 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req,
+ 	unsigned int timeout_ms = READ_ONCE(tm_timeout_ms);
+ 	u64 elapsed_us;
+ 	ktime_t start, deadline;
++	bool spin = true;
+ 
+ 	lockdep_assert_held(&ane->engine_lock);
+ 	ane_dart_mask(ane);
+@@ -341,7 +342,25 @@ int ane_tm_execute(struct ane_device *ane, struct ane_request *req,
+ 		 * the poll before the engine is touched. Residual hazard:
+ 		 * a fault landing between one iteration's latch read and
+ 		 * engine read. */
+-		err = read_poll_timeout(ane_tm_poll_step, status,
++		status = 0;
++		if (spin) {
++			ktime_t until = ktime_add_us(ktime_get(), 20);
++
++			spin = false;
++			do {
++				status = ane_tm_poll_step(ane, req, &finished);
++				if (status)
++					break;
++				cpu_relax();
++			} while (!need_resched() && ktime_before(ktime_get(), until) &&
++				 ktime_before(ktime_get(), deadline));
++		}
++		err = 0;
++		remaining_us = ktime_us_delta(deadline, ktime_get());
++		if (!status && remaining_us <= 0)
++			err = -ETIMEDOUT;
++		else if (!status)
++			err = read_poll_timeout(ane_tm_poll_step, status,
+ 					status != 0, 1, remaining_us, false,
+ 					ane, req, &finished);
+ 		if (!err && status < 0) {

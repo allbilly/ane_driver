@@ -1,0 +1,34 @@
+--- a/drivers/accel/ane/ane_tm.c
++++ b/drivers/accel/ane/ane_tm.c
+@@ -425,6 +425,7 @@
+ 	bool faulted = false;
+ 	int err, status;
+ 	ktime_t deadline = ktime_add_ms(ktime_get(), 1000);
++	bool spin = true;
+ 
+ 	lockdep_assert_held(&ane->engine_lock);
+ 	ane_dart_mask(ane);
+@@ -451,7 +452,22 @@
+ 		 * touched. Residual hazard: a fault landing between one
+ 		 * iteration's latch read and engine read.
+ 		 */
+-		err = read_poll_timeout(ane_tm_poll_step, status,
++		status = 0;
++		if (spin) {
++			ktime_t until = ktime_add_us(ktime_get(), 20);
++
++			spin = false;
++			do {
++				status = ane_tm_poll_step(ane, req, &finished);
++				if (status)
++					break;
++				cpu_relax();
++			} while (!need_resched() && ktime_before(ktime_get(), until) &&
++				 ktime_before(ktime_get(), deadline));
++		}
++		err = 0;
++		if (!status)
++			err = read_poll_timeout(ane_tm_poll_step, status,
+ 					status != 0 || ktime_compare(ktime_get(), deadline) >= 0,
+ 					1, 1000000, false,
+ 					ane, req, &finished);
