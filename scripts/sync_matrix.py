@@ -15,6 +15,8 @@ aurora = home / "aurora"
 aurora_p = home / "aurora-patched"
 opatch = scripts / "omarchy-poll.patch"
 apatch = scripts / "aurora-poll.patch"
+obar = scripts / "omarchy-bars.patch"
+abar = scripts / "aurora-bars.patch"
 
 
 def git(repo, *args):
@@ -23,6 +25,28 @@ def git(repo, *args):
 
 def download(url):
     return sp.check_output(["curl", "-fsSL", "--max-time", "60", "--retry", "2", url])
+
+
+def verify_pair(base, other, folder, poll, bars, revision=None):
+    """Reconstruct both patch stages. Only upgrade an exact polling-only tree."""
+    paths = [Path(folder) / name for name in ("ane.h", "ane_tm.c")]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / folder).mkdir(parents=True)
+        for path in paths:
+            data = ((base / path).read_bytes() if revision is None else
+                    sp.check_output(["git", "-C", base, "show", f"{revision}:{path}"]))
+            (root / path).write_bytes(data)
+        git(root, "apply", poll)
+        previous = [(root / p).read_bytes() for p in paths]
+        git(root, "apply", bars)
+        if other is None:
+            return
+        actual = [(other / p).read_bytes() for p in paths]
+        if actual == previous:
+            git(other, "apply", bars)
+        elif actual != [(root / p).read_bytes() for p in paths]:
+            raise SystemExit(f"Unexpected edits in {other}; refusing to overwrite")
 
 
 def refresh_aurora(sha):
@@ -44,6 +68,7 @@ def refresh_aurora(sha):
         (new / "REVISION").write_text(sha + "\n")
         shutil.copytree(new, other)
         git(other, "apply", apatch)
+        git(other, "apply", abar)
         backup = Path(tempfile.mkdtemp(prefix="aurora-previous-", dir=home))
         print("Previous Aurora pair:", backup, flush=True)
         for old, fresh in [(aurora, new), (aurora_p, other)]:
@@ -76,26 +101,25 @@ def main():
     print(f"Omarchy {current} -> {target}\nAurora  {old} -> {remote}", flush=True)
     if args.check:
         raise SystemExit(int(current != target or old != remote))
+    if (git(patched, "diff", "--cached", "--name-only") or
+            git(patched, "ls-files", "--others", "--exclude-standard") or
+            set(git(patched, "diff", "--name-only").splitlines()) - {"ane/src/ane_tm.c", "ane/src/ane.h"}):
+        raise SystemExit("Unexpected Omarchy worktree changes")
+    verify_pair(stock, patched, "ane/src", opatch, obar, current)
+    verify_pair(aurora, aurora_p, "drivers/accel/ane", apatch, abar)
     if current != target:
-        # Reconstruct the expected diff at this base before touching the worktree.
-        with tempfile.TemporaryDirectory() as tmp:
-            path = "ane/src/ane_tm.c"
-            for sha in (current, target):
-                source = Path(tmp) / path
-                source.parent.mkdir(parents=True, exist_ok=True)
-                source.write_bytes(sp.check_output(["git", "-C", stock, "show", f"{sha}:{path}"]))
-                git(tmp, "apply", opatch)
-                if sha == current and source.read_bytes() != (patched / path).read_bytes():
-                    raise SystemExit("Local polling patch changed; refusing to overwrite")
-        if (git(patched, "diff", "--name-only") != path or git(patched, "diff", "--cached", "--name-only")
-                or git(patched, "ls-files", "--others", "--exclude-standard")):
-            raise SystemExit("Unexpected Omarchy worktree changes")
+        verify_pair(stock, None, "ane/src", opatch, obar, target)
+        git(patched, "apply", "-R", obar)
         git(patched, "apply", "-R", opatch)
         try:
             git(patched, "switch", "--detach", target)
             git(stock, "merge", "--ff-only", target)
+        except sp.CalledProcessError:
+            git(patched, "switch", "--detach", current)
+            raise
         finally:
             git(patched, "apply", opatch)
+            git(patched, "apply", obar)
     if old != remote:
         refresh_aurora(remote)
 

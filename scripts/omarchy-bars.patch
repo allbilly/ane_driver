@@ -1,0 +1,100 @@
+--- a/ane/src/ane.h
++++ b/ane/src/ane.h
+@@ -194,6 +194,7 @@
+ 	 * driver. Written under engine_lock; the tq_bar file reads the counts without it.
+ 	 */
+ 	struct ane_tq_bar {
++		bool t8103;
+ 		u32 val[ANE_TILE_COUNT];
+ 		int qid;
+ 		bool valid;
+--- a/ane/src/ane_tm.c
++++ b/ane/src/ane_tm.c
+@@ -5,6 +5,7 @@
+ #include <linux/iopoll.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include "ane_tm.h"
+ 
+ #define ANE_TM_TIMEOUT_MIN_MS 100
+@@ -110,6 +111,8 @@
+  *      The engine sees exactly what it sees at 0. It shows on a chip whether the queue file keeps its values
+  *      across a job.
+  *
++ *   3  T8103 only: skip all unchanged words after a clean completion on the same queue.
++ *
+  * The driver's copy is dropped wherever the queue file may have changed behind it: when the task manager is armed
+  * (every runtime resume and every recovery), before a partition cycle or a quiesce, and after a job that did not
+  * complete cleanly. The next job then writes all 32 words. The counts are in the device's tq_bar file.
+@@ -117,7 +120,8 @@
+ #define ANE_TQ_BAR_ALL		0
+ #define ANE_TQ_BAR_UNUSED	1
+ #define ANE_TQ_BAR_AUDIT	2
+-static unsigned int tq_bar_cache = ANE_TQ_BAR_ALL;
++#define ANE_TQ_BAR_REUSE	3
++static unsigned int tq_bar_cache = ANE_TQ_BAR_REUSE;
+ 
+ static int ane_tq_bar_cache_set(const char *val, const struct kernel_param *kp)
+ {
+@@ -127,7 +131,7 @@
+ 	err = kstrtouint(val, 0, &mode);
+ 	if (err)
+ 		return err;
+-	if (mode > ANE_TQ_BAR_AUDIT)
++	if (mode > ANE_TQ_BAR_REUSE)
+ 		return -EINVAL;
+ 	WRITE_ONCE(*(unsigned int *)kp->arg, mode);
+ 	return 0;
+@@ -140,7 +144,7 @@
+ 
+ module_param_cb(tq_bar_cache, &ane_tq_bar_cache_ops, &tq_bar_cache, 0644);
+ MODULE_PARM_DESC(tq_bar_cache,
+-		 "queue base-address words per job: 0 write all 32 (default), 1 skip the channels that stay unused, 2 write all and read back the unchanged ones");
++		 "queue BARs: 0 write all, 1 skip unused, 2 audit, 3 reuse unchanged on T8103 (default)");
+ 
+ unsigned int ane_tm_bar_cache_mode(void)
+ {
+@@ -248,6 +252,7 @@
+ 	char reg[24];
+ 
+ 	ane_tq_bar_forget(ane);
++	ane->tq_bar.t8103 = of_device_is_compatible(ane->dev->of_node, "apple,t8103-ane");
+ 	val |= 0x1000;
+ 	if (rec)
+ 		ane_rec_writel(ane, "TM_TQ_EN tm+0x0c", tq_en, val);
+@@ -291,6 +296,8 @@
+ 	int qid = req->qid;
+ 	bool known = mode != ANE_TQ_BAR_ALL && sh->valid && sh->qid == qid;
+ 
++	lockdep_assert_held(&ane->engine_lock);
++	sh->valid = false;
+ 	tq_write32(ane, TQ_STATUS(qid), 0x1);
+ 
+ 	for (int bdx = 0; bdx < ANE_TILE_COUNT; bdx++) {
+@@ -299,7 +306,8 @@
+ 		if (known && sh->val[bdx] == want) {
+ 			u32 have;
+ 
+-			if (mode == ANE_TQ_BAR_UNUSED && !want) {
++			if ((mode == ANE_TQ_BAR_REUSE && sh->t8103) ||
++			    (mode == ANE_TQ_BAR_UNUSED && !want)) {
+ 				sh->skipped++;
+ 				continue;
+ 			}
+@@ -321,7 +329,6 @@
+ 		sh->written++;
+ 	}
+ 	sh->qid = qid;
+-	sh->valid = true;
+ 
+ 	tq_write32(ane, TQ_SIZE1(qid), ((req->td_size >> 2) - 1) << 0x10);
+ 	tq_write32(ane, TQ_ADDR1(qid), req->btsp_iova);
+@@ -513,6 +520,7 @@
+ 	tq_write32(ane, TQ_STATUS(req->qid), 0x0);
+ 	ane_dart_unmask(ane);
+ 	elapsed_us = ktime_us_delta(ktime_get(), start);
++	ane->tq_bar.valid = true;
+ 	if (ane_tm_slow_complete(elapsed_us, timeout_ms))
+ 		dev_warn_ratelimited(ane->dev,
+ 				     "tm completion slow: %llu us (>75%% of tm_timeout_ms=%u)\n",

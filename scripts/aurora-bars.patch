@@ -1,0 +1,67 @@
+--- a/drivers/accel/ane/ane.h
++++ b/drivers/accel/ane/ane.h
+@@ -91,6 +91,11 @@
+ 	 * and protects bo_list, preserved_list and removed.
+ 	 */
+ 	struct mutex engine_lock;
++	/* Queue BAR1 shadow; only clean completion permits reuse. */
++	u32 bars[DRM_ANE_TILE_COUNT];
++	int bars_qid;
++	bool bars_valid;
++	bool bars_t8103;
+ 	/* Serializes runtime-PM references across a recovery cycle. */
+ 	struct mutex pm_lock;
+ 	struct list_head bo_list;
+--- a/drivers/accel/ane/ane_tm.c
++++ b/drivers/accel/ane/ane_tm.c
+@@ -13,6 +13,10 @@
+ #include "ane_pm.h"
+ 
+ #define ANE_TQ_COUNT 8
++
++static bool reuse_bars = true;
++module_param(reuse_bars, bool, 0644);
++MODULE_PARM_DESC(reuse_bars, "Skip unchanged BAR1 writes on T8103 after clean completion");
+ static const int TQ_PRTY_TABLE[ANE_TQ_COUNT] = { 0x1, 0x2, 0x3,	 0x4,
+ 						 0x5, 0x6, 0x1e, 0x1f };
+ 
+@@ -186,6 +190,8 @@
+ 		      : readl(tq_en);
+ 	char reg[24];
+ 
++	ane->bars_valid = false;
++	ane->bars_t8103 = of_device_is_compatible(ane->dev->of_node, "apple,t8103-ane");
+ 	val |= 0x1000;
+ 	if (rec)
+ 		ane_rec_writel(ane, "TM_TQ_EN tm+0x0c", tq_en, val);
+@@ -225,11 +231,19 @@
+ int ane_tm_enqueue(struct ane_device *ane, struct ane_request *req)
+ {
+ 	int qid = req->qid;
+-
++	bool cached = READ_ONCE(reuse_bars) && ane->bars_t8103 &&
++		      ane->bars_valid && ane->bars_qid == qid;
++
++	lockdep_assert_held(&ane->engine_lock);
++	ane->bars_valid = false;
+ 	tq_write32(ane, TQ_STATUS(qid), 0x1);
+ 
+-	for (int bdx = 0; bdx < DRM_ANE_TILE_COUNT; bdx++)
+-		tq_write32(ane, TQ_BAR1(qid, bdx), req->bar[bdx]);
++	for (int bdx = 0; bdx < DRM_ANE_TILE_COUNT; bdx++) {
++		if (!cached || ane->bars[bdx] != req->bar[bdx])
++			tq_write32(ane, TQ_BAR1(qid, bdx), req->bar[bdx]);
++		ane->bars[bdx] = req->bar[bdx];
++	}
++	ane->bars_qid = qid;
+ 
+ 	tq_write32(ane, TQ_SIZE1(qid), ((req->td_size >> 2) - 1) << 0x10);
+ 	tq_write32(ane, TQ_ADDR1(qid), req->btsp_iova);
+@@ -536,6 +550,7 @@
+ 	tq_write32(ane, TQ_STATUS(req->qid), 0x0);
+ 	ane_dart_unmask(ane);
+ 	ane->recovery_unproven = 0;
++	ane->bars_valid = true;
+ 	return 0;
+ 
+ wedge:

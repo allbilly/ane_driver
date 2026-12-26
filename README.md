@@ -29,6 +29,69 @@ Both arms load the same local module. A disables both features; B enables
 both. Use `--ab boost` or `--ab retain` for the isolated comparisons.
 The runner needs sudo to switch modules. Keep the recovery binary intact.
 
+For incremental decode tests use `--ab retain-spin`, `--ab retain-bars`,
+or `--ab retain-both`. Both arms retain same-client buffers with CPU boost
+disabled. A uses no initial spin and rewrites all BARs. B adds a 20 µs
+initial spin, BAR reuse, or both, respectively. The sleep interval stays
+at 1 µs. `combined` still means boost plus retention.
+
+### Patched Omarchy and Aurora modules
+
+Both experimental M1 builds apply `scripts/*-poll.patch` followed by
+`scripts/*-bars.patch`. The first adds one initial spin window of up to
+20 µs per job. The second skips unchanged queue BAR1 writes on T8103.
+Stock and patched modules use their respective upstream mapping and CPU
+boost policies. Neither patch changes DMA permissions or buffer lifetimes.
+
+| A/B test | A: stock | B: patched | Tested source base (build only) |
+| --- | --- | --- | --- |
+| `omarchy` | `tq_bar_cache=0` | `tq_bar_cache=3`, 20 µs spin | `886bd429a97a` |
+| `aurora` | Always write all BARs | `reuse_bars=1`, 20 µs spin | `1f8601e72b01` |
+
+Omarchy modes 1 (skip unchanged zeros) and 2 (readback audit) remain
+available. In both builds the first enqueue and queue changes rewrite all
+BARs. Each enqueue invalidates the shadow until clean completion. Task
+manager enable, including resume and recovery, invalidates it too. A
+changed word is always written, including transitions back to zero.
+The patched drivers still write queue status, descriptor size, address,
+and NID every time.
+
+With the prepared sibling source trees, build and test from `~/ane_driver`:
+
+```bash
+bash scripts/build_matrix.sh --offline
+python3 tests/matrix_bars.py
+```
+
+`--offline` preserves the local source revisions. Without it, the build
+checks upstream first. The updater recognizes the older polling-only
+trees and applies BAR reuse before building. Keep local changes to these
+files in the patch series. The enqueue test uses simulated registers.
+On kernels without the Aurora PMP exports, both Aurora builds use the
+same optional-provider fallback.
+
+For hardware testing, start on a verified three-DART boot with an idle
+ANE, a matching recovery module, and a FreeANE build accepting M1 ABI 1:
+
+```bash
+cd ~/freeane-matrix
+sudo -v
+for driver in omarchy aurora; do
+    python3 ~/ane_driver/scripts/bench_matrix.py --ab "$driver" --pairs 20 --run || break
+done
+```
+
+The runner checks linked and dynamic MUL_MAT correctness once per arm,
+then measures forced TG128 in balanced, shuffled AB/BA pairs. Each trial
+includes a small matmul check and a discarded warm-up. Results go under
+`~/.local/state/freeane/matrix/`. The comparison measures both patches
+together. Recheck PP512, suspend/resume and fault recovery separately.
+
+On the local `ane_driver` build `5fcb4f6c`, `retain-both` measured 81.90
+versus 95.92 tokens/s (arm medians), with a median paired change of
++16.85% over 20 pairs on SmolLM2-135M F16. This result applies only to
+`ane_driver`. The new Omarchy and Aurora BAR patches await hardware tests.
+
 ## Known issues
 
 - [ ] [H13 performance counter access](docs/h13-counters.md) remains blocked. Both one-shot probes are retired.

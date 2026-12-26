@@ -169,10 +169,23 @@ def diagnose(run, plan):
         raise SystemExit("Incorrect results: " + ", ".join(failures))
 
 
+def driver_settings(boost=0, retain=False, spin=0, bars=False):
+    return dict(boost_idle_ms=str(boost), retain_client="Y" if retain else "N",
+                poll_sleep_us="1", poll_spin_us=str(spin), reuse_bars="Y" if bars else "N")
+
+
 driver_tests = {
-    "boost": ("100", "N"),
-    "retain": ("0", "Y"),
-    "combined": ("100", "Y"),
+    "boost": (driver_settings(), driver_settings(boost=100)),
+    "retain": (driver_settings(), driver_settings(retain=True)),
+    "combined": (driver_settings(), driver_settings(boost=100, retain=True)),
+    "retain-spin": (driver_settings(retain=True), driver_settings(retain=True, spin=20)),
+    "retain-bars": (driver_settings(retain=True), driver_settings(retain=True, bars=True)),
+    "retain-both": (driver_settings(retain=True), driver_settings(retain=True, spin=20, bars=True)),
+}
+
+upstream_tests = {
+    "omarchy": ({"tq_bar_cache": "0"}, {"tq_bar_cache": "3"}),
+    "aurora": ({}, {"reuse_bars": "Y"}),
 }
 
 
@@ -184,6 +197,7 @@ def paired_test(args, run, plan, initial, alias):
     spin = module / "parameters/poll_spin_us"
     local = args.ab == "spin"
     driver_test = args.ab in driver_tests
+    arms = driver_tests.get(args.ab, upstream_tests.get(args.ab))
     previous = spin.read_text().strip() if local else None
     def set_spin(value):
         sp.run(["sudo", "tee", spin], input=value + "\n", text=True,
@@ -193,7 +207,8 @@ def paired_test(args, run, plan, initial, alias):
     if local and params()["poll_sleep_us"] == "0":
         raise RuntimeError("poll_sleep_us must be nonzero for a bounded polling test")
     (run / "design.json").write_text(json.dumps(dict(test=args.ab, seed=args.seed,
-        pairs=pairs, previous_spin=previous, metric="forced tg128 tok/s"), indent=2))
+        pairs=pairs, previous_spin=previous, arms=arms,
+        metric="forced tg128 tok/s"), indent=2))
     ratios = []
     reference = None
     checked = set()
@@ -206,22 +221,23 @@ def paired_test(args, run, plan, initial, alias):
                     set_spin("0" if arm == "A" else "20")
                     bid = initial
                 else:
+                    expected = arms["AB".index(arm)]
                     key = "ane_driver" if driver_test else args.ab + ("-stock" if arm == "A" else "-patched")
                     path, bid = plan[key]
                     if inspect(path, alias) != bid:
                         raise RuntimeError("module changed during trial")
                     options = []
                     if driver_test:
-                        boost, retain = ("0", "N") if arm == "A" else driver_tests[args.ab]
-                        options = [f"boost_idle_ms={boost}", f"retain_client={retain}"]
+                        options = [f"{k}={v}" for k, v in expected.items()]
                     unload()
                     load(path, bid, options)
                 settings = params()
                 if local:
                     settings.pop("poll_spin_us")
-                if driver_test:
-                    if (settings.pop("boost_idle_ms"), settings.pop("retain_client")) != (boost, retain):
-                        raise RuntimeError("driver settings did not take effect")
+                else:
+                    for key, value in expected.items():
+                        if settings.pop(key, None) != value:
+                            raise RuntimeError(f"{key}={value} did not take effect")
                     if arm not in checked:
                         benchmark(run / f"check-{arm}", arm, bid, ["python3", "-c",
                             "from scripts.ci_hardware import check_ops; check_ops('linked'); check_ops('dl')"])
@@ -328,9 +344,11 @@ def main():
     if errors:
         parser.error("\n".join(errors))
     if args.ab in driver_tests:
+        for arm, settings in zip("AB", driver_tests[args.ab]):
+            print(arm, settings, flush=True)
         names = output("modinfo", "-F", "parmtype", paths["ane_driver"]).splitlines()
-        if not {"retain_client:bool", "boost_idle_ms:uint"}.issubset(names):
-            parser.error("rebuild ane.ko with boost_idle_ms and retain_client support")
+        if not {"retain_client:bool", "boost_idle_ms:uint", "reuse_bars:bool"}.issubset(names):
+            parser.error("rebuild ane.ko with boost_idle_ms, reuse_bars and retain_client support")
     if args.artifacts_only:
         return
     # All candidates on this branch require three Linux-managed DARTs.
