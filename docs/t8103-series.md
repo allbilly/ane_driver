@@ -32,6 +32,37 @@ reuse first to match the isolated benchmarks. Both upstream branch tips
 were checked byte-for-byte against the corresponding patched driver files.
 Refreshing the matrix does not move the review branches.
 
+## Driver sources and contribution targets
+
+As checked on 2026-12-27, Aurora Silicon and Omacom use separate GitHub
+organizations. Their repositories document how changes flow between them:
+
+* **Aurora development:** [aurora-silicon/linux](https://github.com/aurora-silicon/linux)
+  accepts development changes on `main` and publishes its own releases.
+  Target this tree first for the three Aurora driver changes.
+* **Omarchy kernel integration:** [omacom/linux-aurora](https://github.com/omacom/linux-aurora)
+  maintains an integration branch with distribution changes. Its
+  [carry manifest](https://github.com/omacom/linux-aurora/blob/66e5d4223babe63aec806e8479d8da3cc0a13a82/carry.toml)
+  names `aurora-silicon/linux` ref `rtb-1` as the upstream input and lists
+  selected pending PRs. A merge to Aurora `main` alone does not establish
+  inclusion in Omarchy. Check the integration revision and package pin
+  before requesting a downstream backport.
+* **Standalone driver:** submit the two `omarchy` changes separately to
+  [joshuaswarren/omarchy-ane](https://github.com/joshuaswarren/omarchy-ane).
+  Its [DKMS instructions](https://github.com/joshuaswarren/omarchy-ane/blob/886bd429a97ac78a09ea1c9e787a1a3818e7cf38/README.md#L127-L137)
+  say kernels with in-tree ANE support keep their own modules.
+
+The [Omarchy package recipe](https://github.com/omacom/omarchy-pkgs/blob/42b0025833788b95b0e6534892534ecc9f0df16f/pkgbuilds/linux-aurora/PKGBUILD)
+pins `omacom/linux-aurora` at `06e433eff824`. Its
+[configuration script](https://github.com/omacom/omarchy-pkgs/blob/42b0025833788b95b0e6534892534ecc9f0df16f/pkgbuilds/linux-aurora/configure.sh)
+merges [asahi.config](https://github.com/omacom/linux-aurora/blob/06e433eff82483c8dfcc2b41e2780637d8b3050c/arch/arm64/configs/asahi.config),
+which sets `CONFIG_DRM_ACCEL_ANE=m`. The kernel package therefore builds
+the M1 `ane.ko` from its own source. Installer channels can ship different
+revisions. On an installed Mac, check `uname -r`, `pacman -Q linux-aurora`
+and `modinfo -n ane` to identify the kernel and its on-disk module.
+The measurements below used the review bases above on Asahi `7.3.8+`;
+they do not benchmark a released Omarchy image.
+
 ## Evidence
 
 T8103, kernel `7.3.8+`, SmolLM2-135M F16, forced FreeANE TG128,

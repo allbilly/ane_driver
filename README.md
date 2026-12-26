@@ -40,6 +40,12 @@ at 1 µs. `combined` still means boost plus retention.
 
 ### Patched Omarchy and Aurora modules
 
+The matrix calls Joshua Warren's standalone `omarchy-ane` driver `omarchy`
+and the `aurora-silicon/linux` driver `aurora`. Official Omarchy Mac images
+use a separately pinned `linux-aurora` kernel. See
+[driver sources and contribution targets](docs/t8103-series.md#driver-sources-and-contribution-targets)
+for how these relate.
+
 Both experimental M1 builds apply `scripts/*-poll.patch` followed by
 `scripts/*-bars.patch`. The first adds one initial spin window of up to
 20 µs per job. The second skips unchanged queue BAR1 writes on T8103.
@@ -53,7 +59,7 @@ DMA permissions, buffer lifetimes and default CPU boost are unchanged.
 | A/B test | A: stock | B: patched | Tested source base |
 | --- | --- | --- | --- |
 | `omarchy` | `tq_bar_cache=0` | `tq_bar_cache=3`, 20 µs spin | `886bd429a97a` |
-| `aurora` | Always write all BARs | `reuse_bars=1`, 20 µs spin | `1f8601e72b01` |
+| `aurora` | Write all BARs, scan every job | `reuse_bars=1`, 20 µs spin, `skip_sweep=1` | `1f8601e72b01` |
 
 Omarchy modes 1 (skip unchanged zeros) and 2 (readback audit) remain
 available. In both builds the first enqueue and queue changes rewrite all
@@ -92,14 +98,15 @@ done
 The runner checks linked and dynamic MUL_MAT correctness once per arm,
 then measures forced TG128 in balanced, shuffled AB/BA pairs. Each trial
 includes a small matmul check and a discarded warm-up. Results go under
-`~/.local/state/freeane/matrix/`. The comparison measures both patches
-together, including the sweep optimization for current Aurora builds.
+`~/.local/state/freeane/matrix/`. Each comparison measures the full patch
+series for that driver.
 
 On the local `ane_driver` build `5fcb4f6c`, `retain-both` measured 81.90
 versus 95.92 tokens/s (arm medians), with a median paired change of
 +16.85% over 20 pairs on SmolLM2-135M F16. This result applies only to
 `ane_driver`. The same benchmark on 2026-12-26 compared each upstream
-stock build against its own BAR reuse + polling build:
+stock build against its own BAR reuse + polling build. These measurements
+predate Aurora's same-client scan optimization:
 
 | Driver | Stock → patched build ID | A → B median tok/s | Median paired change (approx. 95% bootstrap interval) | Wins |
 | --- | --- | --- | --- | --- |
