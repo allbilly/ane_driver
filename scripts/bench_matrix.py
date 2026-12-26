@@ -8,8 +8,10 @@ Without --run this only checks the plan. Never unload the permanent DT overlay.
 import argparse
 import fcntl
 import fnmatch
+import hashlib
 import json
 import random
+import re
 import statistics
 import os
 from pathlib import Path
@@ -131,6 +133,76 @@ def benchmark(folder, name, bid, command):
         record.write_text(json.dumps(metadata, indent=2))
 
 
+def check_power_domains(folder, expected):
+    """Sample genpd from the parent terminal so sudo can authenticate."""
+    status = device / "power/runtime_status"
+    deadline = time.monotonic() + 20
+    while status.read_text().strip() != "suspended":
+        if time.monotonic() > deadline:
+            raise RuntimeError("device did not autosuspend after benchmark")
+        time.sleep(0.1)
+    text = output("sudo", "cat", "/sys/kernel/debug/pm_genpd/pm_genpd_summary")
+    states = {fields[0]: fields[1] for line in text.splitlines()
+              if len(fields := line.split()) >= 2 and fields[0].startswith("ane_set")}
+    print("Idle genpd states:", states, flush=True)
+    if not all(states.get(f"ane_set{n}", "").startswith("off") for n in range(1, 6)):
+        raise RuntimeError("Could not confirm all five ANE sets powered off")
+    if output(".ci/build/example-matmul") != "0.5":
+        raise RuntimeError("incorrect output after domain power cycle")
+    verify(expected)
+    (folder / "power-cycle.json").write_text(json.dumps(states, indent=2))
+
+
+def check_iova(folder):
+    """Check for recycled mappings on two independent opens using a private trace."""
+    root = Path("/sys/kernel/tracing/instances") / f"ane-matrix-{os.getpid()}"
+    # The two workers block until their PIDs have been selected. No global tracing.
+    workers = []
+    sp.run(["sudo", "mkdir", root], check=True)
+    try:
+        for _ in range(2):
+            workers.append(sp.Popen(["sh", "-c", "read start && exec .ci/build/example-matmul"],
+                                    stdin=sp.PIPE, stdout=sp.PIPE, text=True))
+        def write(name, value):
+            sp.run(["sudo", "tee", root / name], input=value + "\n",
+                   stdout=sp.DEVNULL, text=True, check=True)
+        write("set_event_pid", " ".join(str(p.pid) for p in workers))
+        write("events/iommu/map/enable", "1")
+        write("events/iommu/unmap/enable", "1")
+        write("tracing_on", "1")
+        for worker in workers:
+            out, _ = worker.communicate("start\n", timeout=20)
+            if worker.returncode or out.strip() != "0.5":
+                raise RuntimeError("incorrect result during IOVA reuse test")
+        write("tracing_on", "0")
+        trace = output("sudo", "cat", root / "trace")
+        # Only retain counts. Trace lines may contain physical addresses.
+        released = set()
+        recycled = set()
+        for line in trace.splitlines():
+            match = re.search(r"-(\d+)\s+.*\b(map|unmap): IOMMU: iova=(0x[\da-fA-F]+)", line)
+            if not match:
+                continue
+            pid, action, addr = match.groups()
+            if action == "unmap" and int(pid) == workers[0].pid:
+                sizes = re.search(r" size=(\d+) unmapped_size=(\d+)", line)
+                if sizes and sizes[1] == sizes[2] and int(sizes[1]):
+                    released.add(addr)
+            if (action == "map" and int(pid) == workers[1].pid and addr in released
+                    and re.search(r" size=[1-9]\d*\b", line)):
+                recycled.add(addr)
+        if not recycled:
+            raise RuntimeError("IOVA reuse not confirmed in filtered IOMMU trace")
+        print("Recycled IOVA starts across opens:", len(recycled), flush=True)
+        (folder / "iova.json").write_text(json.dumps({"recycled_starts": len(recycled)}))
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait()
+        sp.run(["sudo", "rmdir", root], check=True)
+
+
 def diagnose(run, plan):
     """Isolate mapping settings without treating incorrect results as timings."""
     failures = []
@@ -181,12 +253,41 @@ driver_tests = {
     "retain-spin": (driver_settings(retain=True), driver_settings(retain=True, spin=20)),
     "retain-bars": (driver_settings(retain=True), driver_settings(retain=True, bars=True)),
     "retain-both": (driver_settings(retain=True), driver_settings(retain=True, spin=20, bars=True)),
+    "total": (driver_settings(), driver_settings(retain=True, spin=20, bars=True)),
+    "bars-spin": (driver_settings(retain=True, bars=True), driver_settings(retain=True, spin=20, bars=True)),
 }
 
 upstream_tests = {
     "omarchy": ({"tq_bar_cache": "0"}, {"tq_bar_cache": "3"}),
     "aurora": ({}, {"reuse_bars": "Y"}),
 }
+
+comparisons = {}
+for family, (stock, patched) in upstream_tests.items():
+    comparisons[family] = (family + "-stock", family + "-patched")
+    comparisons[family + "-bars"] = (family + "-stock", family + "-bars")
+    comparisons[family + "-spin"] = (family + "-bars", family + "-patched")
+    comparisons[family + "-vs-local"] = (family + "-patched", "ane_driver")
+
+
+def control_path(family):
+    patch = Path(__file__).with_name(f"{family}-bars.patch")
+    key = hashlib.sha256(defaults[family + "-stock"].read_bytes() + patch.read_bytes()).hexdigest()
+    return home / ".local/state/freeane/bar-controls" / family / key / "ane.ko"
+
+
+def ab_design(name):
+    if name in driver_tests:
+        return ("ane_driver", "ane_driver"), driver_tests[name]
+    if name == "spin":
+        return (), None
+    keys = comparisons[name]
+    def config(key):
+        if key == "ane_driver":
+            return driver_tests["total"][1]
+        family, variant = key.split("-")
+        return upstream_tests[family][int(variant != "stock")]
+    return keys, tuple(map(config, keys))
 
 
 def paired_test(args, run, plan, initial, alias):
@@ -196,8 +297,7 @@ def paired_test(args, run, plan, initial, alias):
     print("Order:", " ".join(pairs), flush=True)
     spin = module / "parameters/poll_spin_us"
     local = args.ab == "spin"
-    driver_test = args.ab in driver_tests
-    arms = driver_tests.get(args.ab, upstream_tests.get(args.ab))
+    keys, arms = ab_design(args.ab)
     previous = spin.read_text().strip() if local else None
     def set_spin(value):
         sp.run(["sudo", "tee", spin], input=value + "\n", text=True,
@@ -207,10 +307,10 @@ def paired_test(args, run, plan, initial, alias):
     if local and params()["poll_sleep_us"] == "0":
         raise RuntimeError("poll_sleep_us must be nonzero for a bounded polling test")
     (run / "design.json").write_text(json.dumps(dict(test=args.ab, seed=args.seed,
-        pairs=pairs, previous_spin=previous, arms=arms,
+        pairs=pairs, previous_spin=previous, arms=arms, modules=keys,
         metric="forced tg128 tok/s"), indent=2))
     ratios = []
-    reference = None
+    references = {}
     checked = set()
     try:
         for i, order in enumerate(pairs, 1):
@@ -222,12 +322,12 @@ def paired_test(args, run, plan, initial, alias):
                     bid = initial
                 else:
                     expected = arms["AB".index(arm)]
-                    key = "ane_driver" if driver_test else args.ab + ("-stock" if arm == "A" else "-patched")
+                    key = keys["AB".index(arm)]
                     path, bid = plan[key]
                     if inspect(path, alias) != bid:
                         raise RuntimeError("module changed during trial")
                     options = []
-                    if driver_test:
+                    if key == "ane_driver":
                         options = [f"{k}={v}" for k, v in expected.items()]
                     unload()
                     load(path, bid, options)
@@ -242,9 +342,8 @@ def paired_test(args, run, plan, initial, alias):
                         benchmark(run / f"check-{arm}", arm, bid, ["python3", "-c",
                             "from scripts.ci_hardware import check_ops; check_ops('linked'); check_ops('dl')"])
                         checked.add(arm)
-                if reference is None:
-                    reference = settings
-                if settings != reference:
+                group = arm if args.ab.endswith("-vs-local") else "shared"
+                if settings != references.setdefault(group, settings):
                     raise RuntimeError("Other module parameters differ between trials")
                 label = f"{i:03}-{arm}"
                 folder = run / label
@@ -264,6 +363,13 @@ def paired_test(args, run, plan, initial, alias):
     report = dict(paired_percent=ratios, median_percent=statistics.median(ratios),
                   bootstrap95=[samples[250], samples[9749]], wins=sum(r > 0 for r in ratios),
                   order_medians=dict(zip(("AB", "BA"), map(statistics.median, groups))))
+    for arm in "AB":
+        rows = [json.loads(f.read_text().splitlines()[-1])
+                for f in run.glob(f"[0-9]*-{arm}/benchmark.log")]
+        report[arm] = {key: statistics.median(row[key] for row in rows)
+                       for key in ("tps", "cpu_core_pct", "system_j_per_run")
+                       if rows and all(row.get(key) is not None for row in rows)}
+        print(arm, "medians", report[arm], flush=True)
     (run / "summary.json").write_text(json.dumps(report, indent=2))
     print(f"B vs A: median {report['median_percent']:+.2f}%, approximate 95% bootstrap interval "
           f"[{samples[250]:+.2f}%, {samples[9749]:+.2f}%], B won {report['wins']}/{args.pairs}")
@@ -272,7 +378,10 @@ def paired_test(args, run, plan, initial, alias):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true", help="require all five candidates")
-    parser.add_argument("--ab", choices=["spin", "omarchy", "aurora", *driver_tests], help="paired forced TG128 trials")
+    parser.add_argument("--ab", choices=["spin", *comparisons, *driver_tests], help="paired forced TG128 trials")
+    parser.add_argument("--optimized", action="store_true", help="use retention, BAR reuse and 20 us spin on the local --all candidate")
+    parser.add_argument("--check-domains", action="store_true", help="check genpd after each --all test (requires debugfs)")
+    parser.add_argument("--check-iova", action="store_true", help="confirm IOVA reuse via private tracefs instance")
     parser.add_argument("--pairs", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--diagnose", action="store_true", help="probe stock M1 mapping modes only")
@@ -281,6 +390,8 @@ def main():
     parser.add_argument("--artifacts-only", action="store_true", help="check builds without checking active topology")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if (args.optimized or args.check_domains or args.check_iova) and not args.all:
+        parser.error("--optimized, --check-domains and --check-iova require --all")
     if args.artifacts_only and args.run:
         parser.error("--artifacts-only cannot be used with --run")
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -298,9 +409,10 @@ def main():
         parser.error("run as normal user; specify benchmark after -- for --run")
     paths = defaults.copy() if args.all else {}
     if args.ab:
-        paths = {k: v for k, v in defaults.items() if k.startswith(args.ab + "-")}
-        if args.ab in driver_tests:
-            paths = {"ane_driver": defaults["ane_driver"]}
+        keys, arms = ab_design(args.ab)
+        paths = {k: defaults[k] if k in defaults else control_path(k.split("-")[0]) for k in keys}
+        for arm, key, settings in zip("AB", keys, arms or ()):
+            print(arm, key, settings, flush=True)
     if args.diagnose:
         paths = {k: v for k, v in defaults.items() if k.endswith("-stock")}
     for item in args.module:
@@ -343,9 +455,7 @@ def main():
             errors.append(f"{name}: {exc}")
     if errors:
         parser.error("\n".join(errors))
-    if args.ab in driver_tests:
-        for arm, settings in zip("AB", driver_tests[args.ab]):
-            print(arm, settings, flush=True)
+    if args.ab in driver_tests or args.optimized or (args.ab and args.ab.endswith("-vs-local")):
         names = output("modinfo", "-F", "parmtype", paths["ane_driver"]).splitlines()
         if not {"retain_client:bool", "boost_idle_ms:uint", "reuse_bars:bool"}.issubset(names):
             parser.error("rebuild ane.ko with boost_idle_ms, reuse_bars and retain_client support")
@@ -369,6 +479,10 @@ def main():
     run = Path(tempfile.mkdtemp(dir=root, prefix=time.strftime("%Y%m%d-%H%M%S-")))
     print(run, flush=True)
     benchmark(run / "current", "current", initial, command)
+    if args.check_domains:
+        check_power_domains(run / "current", initial)
+    if args.check_iova:
+        check_iova(run / "current")
     if not plan and not args.ab:
         return
     saved = params(True)
@@ -396,8 +510,15 @@ def main():
             if inspect(path, alias) != bid:
                 raise RuntimeError(f"{path} changed since preflight")
             unload()
-            load(path, bid)
+            settings = driver_tests["total"][1] if args.optimized and name == "ane_driver" else {}
+            load(path, bid, [f"{k}={v}" for k, v in settings.items()])
+            if not settings.items() <= params().items():
+                raise RuntimeError("optimized settings did not take effect")
             benchmark(run / name, name, bid, command)
+            if args.check_domains:
+                check_power_domains(run / name, bid)
+            if args.check_iova:
+                check_iova(run / name)
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)

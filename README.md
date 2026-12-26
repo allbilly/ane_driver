@@ -43,7 +43,7 @@ Both experimental M1 builds apply `scripts/*-poll.patch` followed by
 Stock and patched modules use their respective upstream mapping and CPU
 boost policies. Neither patch changes DMA permissions or buffer lifetimes.
 
-| A/B test | A: stock | B: patched | Tested source base (build only) |
+| A/B test | A: stock | B: patched | Tested source base |
 | --- | --- | --- | --- |
 | `omarchy` | `tq_bar_cache=0` | `tq_bar_cache=3`, 20 µs spin | `886bd429a97a` |
 | `aurora` | Always write all BARs | `reuse_bars=1`, 20 µs spin | `1f8601e72b01` |
@@ -90,7 +90,64 @@ together. Recheck PP512, suspend/resume and fault recovery separately.
 On the local `ane_driver` build `5fcb4f6c`, `retain-both` measured 81.90
 versus 95.92 tokens/s (arm medians), with a median paired change of
 +16.85% over 20 pairs on SmolLM2-135M F16. This result applies only to
-`ane_driver`. The new Omarchy and Aurora BAR patches await hardware tests.
+`ane_driver`. The same benchmark on 2026-12-26 compared each upstream
+stock build against its own BAR reuse + polling build:
+
+| Driver | Stock → patched build ID | A → B median tok/s | Median paired change (approx. 95% bootstrap interval) | Wins |
+| --- | --- | --- | --- | --- |
+| Omarchy | `53b54e37` → `c8c5f23f` | 78.89 → 94.45 | +16.93% (+15.88 to +23.33%) | 19/20 |
+| Aurora | `04aa7659` → `26bea69d` | 65.19 → 76.65 | +17.89% (+12.36 to +23.86%) | 15/20 |
+
+Both arms passed linked and dynamic MUL_MAT. These are within-driver
+comparisons; the runs had different host loads. llama.cpp `012ae5e2`,
+FreeANE `00fb5817` with local T8103 ABI 1 discovery, kernel `7.3.8+`.
+
+### Hardware qualification
+
+The loaded `430f0254` baseline completed 700,203 two-client matmuls in a
+120-second stress run, three runtime resume checks, both 116-case suites,
+and an exact eight-token SmolLM2 completion. The optimized profiles need
+their own qualification. From an idle three-DART boot:
+
+```bash
+cd ~/ane_driver
+bash scripts/build_matrix.sh --offline
+cd ~/freeane-matrix
+bash ~/ane_driver/scripts/validate_matrix.sh --check
+bash ~/ane_driver/scripts/validate_matrix.sh --run
+```
+
+The full run uses sudo for module switching and kernel observations. It
+tests the starting module, local optimized module, and both upstream pairs.
+`STRESS_SECONDS` defaults to 120 per profile. Two clients continually
+allocate and release weight plans and check every result. The runner checks
+autosuspend, linked/dynamic operators, exact text, PP512 and TG128. Inspect
+the PP512 medians for regressions; no automatic slowdown threshold is set.
+Where available, a private tracefs instance checks for recycled IOVA starts
+between two processes and debugfs checks the five SET domains report off
+before a correct resume. Missing kernel interfaces produce explicit skips.
+Runtime suspend alone does not prove physical power gating.
+
+`PAIRS` defaults to 20 per comparison. The additional `--ab` modes are:
+
+* `total`: local strict baseline vs retention, reuse and spin (boost off).
+* `bars-spin`: local retention + reuse vs adding the spin.
+* `omarchy-bars`, `aurora-bars`: stock vs BAR-only control, built from
+  stock plus the BAR patch in temporary build directories.
+* `omarchy-spin`, `aurora-spin`: BAR-only control vs adding polling.
+* `omarchy-vs-local`, `aurora-vs-local`: patched upstream vs optimized
+  local settings. These compare whole configurations.
+
+`summary.json` reports medians including child CPU time as a percentage
+of one core and estimated whole-system joules per benchmark invocation
+when the SMC sensor is available. This includes startup, warm-up inside
+llama-bench and other machine activity; it does not measure ANE-only energy.
+
+The suite never initiates system sleep or induces hardware faults. On a
+supervised test host, save work, verify a wake source, then use
+`systemctl suspend`. After waking, rerun `python3 ~/ane_driver/scripts/qualify.py`
+from the FreeANE checkout and inspect the kernel log. Live fault recovery
+and physical rail measurements remain separate hardware checks.
 
 ## Known issues
 
