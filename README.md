@@ -11,6 +11,9 @@ physical power cycling, suspend/resume, and llama.cpp correctness on M1.
 
 ## Decode experiments
 
+See [T8103 review branches and measurements](docs/t8103-series.md) for
+the individual commits, tested upstream bases and remaining hardware checks.
+
 `boost_idle_ms=100` requests the maximum CPU policy frequency during engine
 execution and holds the request for 100 ms after the last job. This can
 raise power use. Set `boost_idle_ms=0` to disable it. The governor and
@@ -112,9 +115,10 @@ FreeANE `00fb5817` with local T8103 ABI 1 discovery, kernel `7.3.8+`.
 The six profiles in `20261226-150239-e5exz8la` passed two-client stress,
 three runtime resumes each, IOVA reuse, SET domain checks, both 116-case
 suites and exact eight-token completion. Aurora `26bea69d` in that run
-predates sweep skipping. It measured 93.86 vs 96.34 tok/s for optimized
-local in a separate paired test (+2.63% for local, 20/20). The new Aurora
-build `1309f632` awaits hardware qualification. From an idle three-DART boot:
+predates sweep skipping. On Aurora `1309f632`, enabling sweep skipping
+improved forced TG128 by 3.22% (20/20 pairs). Both arms passed operator
+checks. The full stability suite still needs repeating on that build.
+From an idle three-DART boot:
 
 ```bash
 cd ~/ane_driver
