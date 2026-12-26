@@ -78,26 +78,44 @@
             #address-cells = <2>;
             #size-cells = <2>;
 
-            ane_dart: iommu@26b800000 {
+            ane_dart0: iommu@26b800000 {
                 compatible = "apple,t8103-dart";
                 reg = <0x2 0x6b800000 0 0x4000>;
+                apple,dma-range = <0 0 0 0xe0000000>;
                 #iommu-cells = <1>;
                 interrupt-parent = <0xfeed0001>; /* existing AIC */
                 interrupts = <0 417 4>; /* AIC_IRQ, level high */
                 power-domains = <0xfeed0002>; /* existing ane_sys */
             };
 
-            ane@26a000000 {
-                compatible = "apple,t8103-ane";
-                iommus = <&ane_dart 0>;
-                reg-names = "engine", "dart0", "dart1", "dart2";
-                reg = <0x2 0x6bc04000 0 0x24000>,
-                      <0x2 0x6b800000 0 0x4000>,
-                      <0x2 0x6b810000 0 0x4000>,
-                      <0x2 0x6b820000 0 0x4000>;
+            ane_dart1: iommu@26b810000 {
+                compatible = "apple,t8103-dart";
+                reg = <0x2 0x6b810000 0 0x4000>;
+                apple,dma-range = <0 0 0 0xe0000000>;
+                #iommu-cells = <1>;
                 interrupt-parent = <0xfeed0001>;
-                interrupt-names = "ane", "dart";
-                interrupts = <0 416 4>, <0 417 4>;
+                interrupts = <0 417 4>;
+                power-domains = <0xfeed0002>;
+            };
+
+            ane_dart2: iommu@26b820000 {
+                compatible = "apple,t8103-dart";
+                reg = <0x2 0x6b820000 0 0x4000>;
+                apple,dma-range = <0 0 0 0xe0000000>;
+                #iommu-cells = <1>;
+                interrupt-parent = <0xfeed0001>;
+                interrupts = <0 417 4>;
+                power-domains = <0xfeed0002>;
+            };
+
+            ane@26bc04000 {
+                compatible = "apple,t8103-ane";
+                iommus = <&ane_dart0 0>, <&ane_dart1 0>, <&ane_dart2 0>;
+                reg-names = "engine";
+                reg = <0x2 0x6bc04000 0 0x24000>;
+                interrupt-parent = <0xfeed0001>;
+                interrupt-names = "ane";
+                interrupts = <0 416 4>;
                 power-domains = <&ane_set1>, <&ane_set2>, <&ane_set3>,
                                 <&ane_set4>, <&ane_set5>;
             };

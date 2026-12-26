@@ -7,6 +7,8 @@
 #include <linux/atomic.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/workqueue.h>
 #include <linux/spinlock.h>
 
 #include <drm/drm_device.h>
@@ -51,6 +53,19 @@ struct ane_device {
 	struct list_head mapped_list;
 	struct list_head preserved_list;
 	u64 job_seq;
+	u64 mapped_client;
+	struct ane_boost {
+		struct mutex lock;
+		struct delayed_work off;
+		struct notifier_block nb;
+		struct ane_boost_slot *slots;
+		int nslots;
+		unsigned long last_end;
+		atomic_t stopping;
+		bool nb_registered;
+		bool busy;
+		bool on;
+	} boost;
 
 	atomic_t wedged;
 	bool removed;
@@ -73,14 +88,16 @@ struct ane_device {
 	bool stats_registered;
 };
 
+int ane_boost_init(struct ane_device *ane);
+void ane_boost_begin(struct ane_device *ane);
+void ane_boost_end(struct ane_device *ane);
+void ane_boost_suspend(struct ane_device *ane);
+void ane_boost_exit(struct ane_device *ane);
+
 struct ane_hw {
 	struct {
 		u64 vm_base;
 		u64 vm_size;
-		u32 ttbr;
-		u32 select;
-		u32 command;
-		u32 invalidate;
 	} dart;
 };
 

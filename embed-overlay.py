@@ -33,7 +33,7 @@ def embed(source, target):
             break
         elif token not in (2, 4):
             raise ValueError(f"invalid FDT token {token}")
-    if [len(v) for v in offsets.values()] != [2, 1, 1]:
+    if [len(v) for v in offsets.values()] != [4, 3, 1]:
         raise ValueError(f"unexpected external phandle locations: {offsets}")
     if b"__symbols__" in nodes or b"__fixups__" in nodes:
         raise ValueError("runtime overlay must not depend on a live symbol table")

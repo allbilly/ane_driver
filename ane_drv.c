@@ -8,6 +8,8 @@
 #include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
+#include <linux/of_address.h>
+#include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -31,6 +33,10 @@ static bool map_wc;
 module_param(map_wc, bool, 0644);
 MODULE_PARM_DESC(map_wc, "Map GEM buffers write-combining instead of cacheable (default N)");
 
+static bool retain_client;
+module_param(retain_client, bool, 0644);
+MODULE_PARM_DESC(retain_client, "Keep this DRM client's previous BOs accessible between jobs (default N: strict per-job DMA)");
+
 struct ane_bo {
 	struct drm_gem_object base;
 	struct list_head node;
@@ -40,6 +46,7 @@ struct ane_bo {
 	u32 npages;
 	struct page **pages;
 	dma_addr_t iova;
+	u64 client_id;
 	u64 job_seq;
 	bool mapped;
 };
@@ -143,8 +150,7 @@ static int ane_iommu_reserve(struct ane_device *ane, struct ane_bo *bo)
 	return 0;
 }
 
-static int ane_bo_dart_map_locked(struct ane_device *ane, struct ane_bo *bo,
-				  bool *dirty)
+static int ane_bo_dart_map_locked(struct ane_device *ane, struct ane_bo *bo)
 {
 	int err;
 
@@ -165,7 +171,6 @@ static int ane_bo_dart_map_locked(struct ane_device *ane, struct ane_bo *bo,
 	bo->mm->color = ANE_MM_BO_MAPPED;
 	bo->mapped = true;
 	list_add_tail(&bo->mapped_node, &ane->mapped_list);
-	*dirty = true;
 	return 0;
 }
 
@@ -206,7 +211,7 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 
 	mutex_lock(&ane->iommu_lock);
 	if (ane_bo_dart_unmap_locked(ane, bo, &gather))
-		ane_dart_invalidate_all_locked(ane);
+		iommu_iotlb_sync(ane->domain, &gather);
 	WARN_ON_ONCE(ane_dart_scratch_in(ane, mm));
 	drm_mm_remove_node(mm);
 	bo->mm = NULL;
@@ -217,7 +222,7 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 }
 
 static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
-			    int count)
+			    int count, u64 client)
 {
 	struct iommu_iotlb_gather gather;
 	struct ane_bo *bo, *tmp;
@@ -226,6 +231,14 @@ static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
 	int err = 0;
 
 	lockdep_assert_held(&ane->engine_lock);
+	/* A shared handle may name a foreign BO. Fall back to strict mode for
+	 * the entire job; never cache a mixed set under one client's ID.
+	 */
+	if (!READ_ONCE(retain_client))
+		client = 0;
+	for (int i = 0; client && i < count; i++)
+		if (job[i]->client_id != client)
+			client = 0;
 	seq = ++ane->job_seq;
 	for (int i = 0; i < count; i++)
 		job[i]->job_seq = seq;
@@ -233,18 +246,24 @@ static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
 	iommu_iotlb_gather_init(&gather);
 	mutex_lock(&ane->iommu_lock);
 
-	list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
-		if (bo->job_seq != seq)
-			dirty |= ane_bo_dart_unmap_locked(ane, bo, &gather);
+	if (!ane_can_reuse_domain(ane->mapped_client, client)) {
+		list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
+			if (bo->job_seq != seq)
+				dirty |= ane_bo_dart_unmap_locked(ane, bo, &gather);
+	}
+	ane->mapped_client = 0;
 
+	/* Complete fast unmaps before installing the next job's mappings. */
+	if (dirty)
+		iommu_iotlb_sync(ane->domain, &gather);
 	for (int i = 0; i < count; i++) {
-		err = ane_bo_dart_map_locked(ane, job[i], &dirty);
+		err = ane_bo_dart_map_locked(ane, job[i]);
 		if (err)
 			break;
 	}
 
-	if (dirty)
-		ane_dart_invalidate_all_locked(ane);
+	if (!err)
+		ane->mapped_client = client;
 	mutex_unlock(&ane->iommu_lock);
 	return err;
 }
@@ -395,6 +414,7 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 		return -ENOMEM;
 	INIT_LIST_HEAD(&bo->node);
 	INIT_LIST_HEAD(&bo->mapped_node);
+	bo->client_id = file->client_id;
 
 	gem = &bo->base;
 	gem->funcs = &ane_gem_object_funcs;
@@ -560,7 +580,7 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		goto unlock;
 	}
 
-	err = ane_dart_confine(ane, job, njob);
+	err = ane_dart_confine(ane, job, njob, file->client_id);
 	if (req.profile_submit) {
 		req.lookup_ns = locking - start;
 		req.lock_ns = locked - locking;
@@ -576,9 +596,18 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	if (err < 0)
 		goto unlock;
 
+	/* Keep the shared provider IRQ from consuming the fault latch while
+	 * the serialized completion poll is responsible for fault handling.
+	 */
+	ane_boost_begin(ane);
+	disable_irq(ane->dart_irq);
 	err = ane_tm_execute(ane, &req);
-	if (err)
+	enable_irq(ane->dart_irq);
+	ane_boost_end(ane);
+	if (err) {
+		ane->mapped_client = 0;
 		ane->bars_valid = false;
+	}
 
 unlock:
 	mutex_unlock(&ane->engine_lock);
@@ -700,12 +729,18 @@ static int ane_iommu_domain_init(struct ane_device *ane)
 
 	if (!domain)
 		return -EPROBE_DEFER;
+	if (!iommu_is_dma_domain(domain) || !domain->pgsize_bitmap)
+		return -EINVAL;
 
 	ane->domain = domain;
 	ane->shift = __ffs(ane->domain->pgsize_bitmap);
 
 	min_iova = ane->hw->dart.vm_base;
 	max_iova = min_iova + ane->hw->dart.vm_size - (1UL << ane->shift);
+	if (ane->shift != PAGE_SHIFT ||
+	    min_iova < domain->geometry.aperture_start ||
+	    max_iova - 1 > domain->geometry.aperture_end)
+		return -EINVAL;
 	ane->iova_span = max_iova - min_iova;
 
 	drm_mm_init(&ane->mm, min_iova, ane->iova_span);
@@ -716,15 +751,6 @@ static int ane_iommu_domain_init(struct ane_device *ane)
 static void ane_iommu_domain_free(struct ane_device *ane)
 {
 	drm_mm_takedown(&ane->mm);
-}
-
-static void ane_iommu_remap_ttbr(struct ane_device *ane)
-{
-	/* L2 DMA fails without */
-	writel_relaxed(readl_relaxed(ane->dart0 + ane->hw->dart.ttbr),
-		       ane->dart1 + ane->hw->dart.ttbr);
-	writel_relaxed(readl_relaxed(ane->dart0 + ane->hw->dart.ttbr),
-		       ane->dart2 + ane->hw->dart.ttbr);
 }
 
 static void ane_detach_genpd(struct ane_device *ane)
@@ -779,30 +805,47 @@ static int ane_attach_genpd(struct ane_device *ane)
 	return 0;
 }
 
-static int ane_mask_dart_irq_once(struct ane_device *ane)
+/* Translation and invalidation belong to apple-dart. Only access the
+ * fault registers through these aliases, never claim the provider MMIO.
+ */
+static int ane_fault_banks_init(struct ane_device *ane)
 {
-	struct device_node *node = ane->dev->of_node;
-	struct property *prop;
-	int err;
+	struct device_node *np = ane->dev->of_node;
+	void __iomem **banks[] = { &ane->dart0, &ane->dart1, &ane->dart2 };
 
-	if (of_property_read_bool(node, "apple,ane-polled-fault-irq"))
-		return 0;
-	prop = kzalloc(sizeof(*prop), GFP_KERNEL);
-	if (!prop)
-		return -ENOMEM;
-	prop->name = kstrdup("apple,ane-polled-fault-irq", GFP_KERNEL);
-	if (!prop->name) {
-		kfree(prop);
-		return -ENOMEM;
+	if (!of_device_is_compatible(np, "apple,t8103-ane") ||
+	    of_count_phandle_with_args(np, "iommus", "#iommu-cells") != 3)
+		return -EINVAL;
+
+	for (int i = 0; i < 3; i++) {
+		struct of_phandle_args args;
+		struct resource res;
+		int irq, ret;
+
+		ret = of_parse_phandle_with_args(np, "iommus", "#iommu-cells",
+						 i, &args);
+		if (ret)
+			return ret;
+		if (!of_device_is_compatible(args.np, "apple,t8103-dart") ||
+		    !of_device_is_available(args.np) ||
+		    args.args_count != 1 || args.args[0] ||
+		    of_address_to_resource(args.np, 0, &res) ||
+		    res.start != 0x26b800000ULL + i * 0x10000 ||
+		    resource_size(&res) != 0x4000) {
+			of_node_put(args.np);
+			return -EINVAL;
+		}
+		irq = of_irq_get(args.np, 0);
+		of_node_put(args.np);
+		if (irq < 0)
+			return irq;
+		if (!irq || (i && irq != ane->dart_irq))
+			return -EINVAL;
+		ane->dart_irq = irq;
+		*banks[i] = devm_ioremap(ane->dev, res.start, resource_size(&res));
+		if (!*banks[i])
+			return -ENOMEM;
 	}
-	of_property_set_flag(prop, OF_DYNAMIC);
-	err = of_add_property(node, prop);
-	if (err) {
-		kfree(prop->name);
-		kfree(prop);
-		return err;
-	}
-	disable_irq(ane->dart_irq);
 	return 0;
 }
 
@@ -843,11 +886,6 @@ static int ane_platform_probe(struct platform_device *pdev)
 		goto detach_genpd;
 	}
 
-	ane->dart_irq = platform_get_irq_byname(pdev, "dart");
-	if (ane->dart_irq < 0) {
-		err = -ENODEV;
-		goto detach_genpd;
-	}
 	ane->engine = devm_platform_ioremap_resource_byname(pdev, "engine");
 	if (IS_ERR(ane->engine)) {
 		err = PTR_ERR(ane->engine);
@@ -903,44 +941,21 @@ static int ane_platform_probe(struct platform_device *pdev)
 		dev_info(dev, "perf counter window: %pR\n", res);
 	}
 
-	ane->dart1 = devm_platform_ioremap_resource_byname(pdev, "dart1");
-	if (IS_ERR(ane->dart1)) {
-		err = PTR_ERR(ane->dart1);
+
+	err = ane_fault_banks_init(ane);
+	if (err) {
+		dev_err_probe(dev, err, "need three T8103 DART providers on stream 0\n");
 		goto detach_genpd;
 	}
-
-	ane->dart2 = devm_platform_ioremap_resource_byname(pdev, "dart2");
-	if (IS_ERR(ane->dart2)) {
-		err = PTR_ERR(ane->dart2);
-		goto detach_genpd;
-	}
-
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dart0");
-	if (!res) {
-		err = -ENODEV;
-		goto detach_genpd;
-	}
-
-	ane->dart0 = devm_ioremap(dev, res->start, resource_size(res));
-	if (!ane->dart0) {
-		err = -ENOMEM;
-		goto detach_genpd;
-	}
-
 	mutex_init(&ane->iommu_lock);
 	mutex_init(&ane->engine_lock);
 
 	err = ane_iommu_domain_init(ane);
 	if (err < 0)
 		goto detach_genpd;
-	err = ane_mask_dart_irq_once(ane);
-	if (err) {
-		ane_iommu_domain_free(ane);
-		goto detach_genpd;
-	}
-
-	ane_iommu_remap_ttbr(ane);
-	ane_dart_clear_faults(ane);
+	err = ane_boost_init(ane);
+	if (err)
+		dev_warn(dev, "CPU frequency boost unavailable: %d\n", err);
 	ane_tm_enable(ane);
 
 	pm_runtime_set_autosuspend_delay(dev, 1000);
@@ -958,13 +973,14 @@ static int ane_platform_probe(struct platform_device *pdev)
 	if (err < 0)
 		goto disable_pm;
 
-	dev_info(dev, "loaded ane (per-job DART confinement + latch-first poll)!\n");
+	dev_info(dev, "loaded ane (three DARTs, retain_client=%d)\n", retain_client);
 
 	return 0;
 
 disable_pm:
 	ane_timeline_remove(ane);
 	pm_runtime_disable(dev);
+	ane_boost_exit(ane);
 	pm_runtime_dont_use_autosuspend(dev);
 	ane_iommu_domain_free(ane);
 detach_genpd:
@@ -985,7 +1001,6 @@ static void ane_platform_remove(struct platform_device *pdev)
 	drm_dev_unregister(&ane->drm);
 	if (resumed >= 0) {
 		ane_tm_disable(ane);
-		ane_dart_clear_faults(ane);
 		pm_runtime_put_noidle(ane->dev);
 	}
 	mutex_lock(&ane->engine_lock);
@@ -993,6 +1008,7 @@ static void ane_platform_remove(struct platform_device *pdev)
 	mutex_unlock(&ane->engine_lock);
 
 	pm_runtime_disable(ane->dev);
+	ane_boost_exit(ane);
 	pm_runtime_dont_use_autosuspend(ane->dev);
 	ane_iommu_domain_free(ane);
 	ane_detach_genpd(ane);
@@ -1000,9 +1016,7 @@ static void ane_platform_remove(struct platform_device *pdev)
 
 static int __maybe_unused ane_runtime_suspend(struct device *dev)
 {
-	struct ane_device *ane = dev_get_drvdata(dev);
-
-	ane_dart_invalidate_all(ane);
+	ane_boost_suspend(dev_get_drvdata(dev));
 	return 0;
 }
 
@@ -1010,8 +1024,6 @@ static int __maybe_unused ane_runtime_resume(struct device *dev)
 {
 	struct ane_device *ane = dev_get_drvdata(dev);
 
-	ane_iommu_remap_ttbr(ane);
-	ane_dart_clear_faults(ane);
 	ane_tm_enable(ane);
 	return 0;
 }
@@ -1023,25 +1035,15 @@ static const struct dev_pm_ops ane_pm_ops = {
 };
 // clang-format on
 
-#define DART_T8020_STREAM_COMMAND	     0x20
-#define DART_T8020_STREAM_SELECT	     0x34
-#define DART_T8020_TTBR			     0x200
-#define DART_T8020_STREAM_COMMAND_INVALIDATE BIT(20)
-
 static const struct ane_hw ane_hw_t8020 = {
 	.dart = {
 		.vm_base = 0x4000,
 		.vm_size = 0xe0000000,
-		.ttbr = DART_T8020_TTBR,
-		.select = DART_T8020_STREAM_SELECT,
-		.command = DART_T8020_STREAM_COMMAND,
-		.invalidate = DART_T8020_STREAM_COMMAND_INVALIDATE,
 	},
 };
 
 static const struct of_device_id ane_of_match[] = {
 	{ .compatible = "apple,t8103-ane", .data = &ane_hw_t8020 },
-	{ .compatible = "apple,t6000-ane", .data = &ane_hw_t8020 },
 	{}
 };
 

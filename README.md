@@ -1,5 +1,34 @@
 # ANE runtime device tree overlay and loadable KMD
 
+**Experimental T8103 three-DART pair.** Keep `ane_dt.ko` and `ane.ko` from
+this build together. Do not install over the known-good pair. The runtime
+overlay persists until reboot. Start on a fresh boot with the old overlay
+and driver prevented from autoloading. Check the three DART bindings and
+the shared IRQ before running `example-matmul` (expected `0.5`). Stop on
+any fault or incorrect output. Reboot with the original modules to revert.
+Before merging, test allocation/free and IOVA reuse, repeated inference,
+physical power cycling, suspend/resume, and llama.cpp correctness on M1.
+
+## Decode experiments
+
+`boost_idle_ms=100` requests the maximum CPU policy frequency during engine
+execution and holds the request for 100 ms after the last job. This can
+raise power use. Set `boost_idle_ms=0` to disable it. The governor and
+thermal limits remain in control. The implementation is adapted from
+Aurora Linux `1f8601e72b01` (`drivers/accel/ane/ane_boost.c`).
+
+`retain_client=0` keeps per-job DMA isolation. For trusted workloads only,
+`retain_client=1` lets a job access other previously mapped buffers belonging
+to the same DRM client, including callers sharing a file descriptor. A
+client change or mixed-owner job forces a mapping sweep. Disabling retention
+takes effect at the next submission. Buffer destruction still unmaps the BO.
+
+From a prepared FreeANE checkout on a three-DART boot, run
+`python3 ~/ane_driver/scripts/bench_matrix.py --ab combined --pairs 20 --run`.
+Both arms load the same local module. A disables both features; B enables
+both. Use `--ab boost` or `--ab retain` for the isolated comparisons.
+The runner needs sudo to switch modules. Keep the recovery binary intact.
+
 ## Known issues
 
 - [ ] [H13 performance counter access](docs/h13-counters.md) remains blocked. Both one-shot probes are retired.
@@ -44,8 +73,8 @@ ls -l /dev/accel/
    embedded overlay.
 3. `ane.ko`, which binds to the new accelerator node.
 
-The overlay adds `ane_base`, `ane_set1` through `ane_set5`, DART at
-`0x26b800000`, and the ANE engine register range at `0x26bc04000`. It uses AIC
+The overlay adds `ane_base`, `ane_set1` through `ane_set5`, DARTs at
+`0x26b800000`, `0x26b810000`, `0x26b820000`, and the ANE engine at `0x26bc04000`. It uses AIC
 interrupts 416 and 417 and DART stream 0. Those resources come from
 [Eileen Yoon's T8103 device tree patch](https://github.com/eiln/linux/commit/bf6651bb55212f2cfab573bd0d49bf5c601b4703).
 Existing boot ANE nodes are used as-is; conflicting partial trees are refused.
@@ -309,11 +338,8 @@ respectively; continuous polling measured 86.31. Leave spin disabled.
 `reuse_bars=1` skips writes to unchanged task queue buffer addresses
 (default off). The first job, a queue change, resume or failed execution
 forces a full rewrite. Only register values are cached. Per-job buffer
-lookup and DART confinement still run. Secondary DART invalidations now
-start before the primary flush and both completions are polled before
-return. On M1 the 576×576 projection's sampled enqueue time fell from
-6.71 to 0.71 µs with BAR reuse and confinement from 7.04 to 5.00 µs
-with overlapping invalidations. These are individual stage snapshots.
+lookup and DART confinement still run. Linux synchronizes the fast unmap
+gather before new mappings and handles mapping invalidations for all banks.
 
 GEM buffers are mapped cacheable (`MT_NORMAL`) by default with `IOMMU_CACHE`
 and batched per-job DART TLB invalidations, since T8103 DART DMA is hardware
@@ -399,21 +425,12 @@ submission path here; in-kernel `verify_private` intentionally returns
 
 The KMD is derived from the local `allbilly/libane` checkout at
 `1e0afd832cf171be543d18069cef726aae2b9634`, including its `linux/device.h` include
-fix. This copy adds the module dependency, GEM object lifetime cleanup,
-persistent DART IRQ masking, and runtime PM error handling needed for reloads.
-Removal disables task manager interrupts and acknowledges pending errors in
-the secondary DART banks.
-
-The KMD retains the original driver's polling design. Its combined ANE/DART
-fault IRQ stays masked until reboot because the stock IOMMU handler covers
-only the primary DART bank. The added `apple,ane-polled-fault-irq` device tree
-property records that the mask was taken, so repeated KMD loads do not keep
-incrementing the IRQ disable count. As in the original driver, hardware faults
-on this masked line are not reported asynchronously by the stock handler;
-the numerical tests and submission timeouts remain necessary checks.
+fix. The three providers own the translation tables and invalidations.
+During synchronous execution the driver masks the shared DART IRQ to
+preserve fault latches for polling, then restores it on return.
 It retains the original MIT/GPL licensing and Eileen Yoon's copyright.
 
-Builds passed against the running `7.1.13+` tree and the installed stock Fedora
+The earlier single-DART builds passed against the `7.1.13+` tree and the installed stock Fedora
 Asahi `6.17.12-400.asahi.fc42.aarch64+16k` and
 `6.19.14-400.asahi.fc42.aarch64+16k` development packages. An offline
 `fdtoverlay` merge against this machine's live tree passed the register,

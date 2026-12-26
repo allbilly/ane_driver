@@ -3,6 +3,12 @@
 #ifndef ANE_SUBMIT_H
 #define ANE_SUBMIT_H
 
+/* A zero owner means a strict job or an uncertain mapping set. */
+static inline int ane_can_reuse_domain(u64 mapped_client, u64 client)
+{
+	return client && mapped_client == client;
+}
+
 /* TQ_SIZE1 encodes the first descriptor in words minus one. TM_INFO
  * reserves the low 16 bits for the count. Subsequent descriptors can
  * differ in size, but each needs at least the ten-word H13 header.

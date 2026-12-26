@@ -90,6 +90,9 @@ static int __init ane_dt_init(void)
 		PMGR_PATH "/power-controller@c028",
 		PMGR_PATH "/power-controller@c030",
 		"/soc/iommu@26b800000",
+		"/soc/iommu@26b810000",
+		"/soc/iommu@26b820000",
+		"/soc/ane@26bc04000",
 	};
 	struct device_node *aic = NULL, *sys = NULL, *cpu = NULL;
 	struct device_node *soc = NULL, *pmgr = NULL, *node;

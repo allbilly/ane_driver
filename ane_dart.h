@@ -5,10 +5,6 @@
 
 #include "ane.h"
 
-#define DART_T8020_STREAM_COMMAND		0x20
-#define DART_T8020_STREAM_COMMAND_BUSY		BIT(2)
-#define DART_T8020_STREAM_COMMAND_INVALIDATE	BIT(20)
-#define DART_T8020_STREAM_SELECT		0x34
 #define DART_T8020_ERROR			0x40
 #define DART_T8020_ERROR_FLAG			BIT(31)
 #define DART_T8020_ERROR_ADDR_LO		0x50
@@ -21,8 +17,6 @@ enum ane_mm_color {
 	ANE_MM_PRESERVED = 3,
 };
 
-void ane_dart_invalidate_all_locked(struct ane_device *ane);
-void ane_dart_invalidate_all(struct ane_device *ane);
 bool ane_dart_faulted(struct ane_device *ane, u64 *iova, u32 *status, int *bank);
 void ane_dart_clear_faults(struct ane_device *ane);
 

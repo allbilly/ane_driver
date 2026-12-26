@@ -1,7 +1,7 @@
 ifneq ($(KERNELRELEASE),)
 ccflags-y += -I$(src)
 obj-m := ane.o ane_dt.o
-ane-y := ane_drv.o ane_dart.o ane_tm.o ane_guard.o ane_private.o ane_perf.o
+ane-y := ane_drv.o ane_dart.o ane_tm.o ane_guard.o ane_private.o ane_perf.o ane_boost.o
 $(obj)/ane_dt.o: $(src)/overlay_blob.h
 else
 KVER ?= $(shell uname -r)
@@ -11,7 +11,7 @@ PYTHON ?= python3
 MODULE_DIR := /lib/modules/$(KVER)/extra/ane
 DKMS_VERSION := $(shell sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' dkms.conf)
 DKMS_SRC := $(DESTDIR)/usr/src/ane-$(DKMS_VERSION)
-DKMS_FILES := Makefile dkms.conf ane.h ane_dart.h ane_dart.c ane_tm.h ane_submit.h ane_drv.c ane_tm.c ane_guard.h ane_guard.c \
+DKMS_FILES := Makefile dkms.conf ane.h ane_boost.c ane_dart.h ane_dart.c ane_tm.h ane_submit.h ane_drv.c ane_tm.c ane_guard.h ane_guard.c \
               ane_private.h ane_private.c ane_perf.h ane_perf.c ane_dt.c ane-overlay.dts embed-overlay.py 99-ane.rules
 
 .PHONY: all check-kernel install uninstall clean

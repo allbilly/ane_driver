@@ -629,6 +629,13 @@ static int ane_tm_run(struct ane_device *ane, struct ane_request *req)
 			err = -ETIMEDOUT;
 		if (ane_dart_faulted(ane, &fault_iova, &fault_status, &fault_bank)) {
 			faulted = true;
+			/* Only SID 0 belongs to the ANE domain. Never install a
+			 * scratch mapping in response to another stream's fault.
+			 */
+			if (fault_status & GENMASK(27, 24)) {
+				err = -EIO;
+				break;
+			}
 			err = ane_dart_drain_fault(ane, fault_iova);
 			if (err)
 				break;

@@ -10,6 +10,11 @@ typedef uint64_t u64;
 
 int main(void)
 {
+	assert(!ane_can_reuse_domain(0, 0));
+	assert(!ane_can_reuse_domain(0, 17));
+	assert(!ane_can_reuse_domain(17, 0));
+	assert(!ane_can_reuse_domain(17, 18));
+	assert(ane_can_reuse_domain(17, 17));
 	assert(!ane_check_sizes(1, 504, 504, 32768, 16384));
 	assert(!ane_check_sizes(1, 628, 628, 16384, 16384));
 	assert(!ane_check_sizes(4, 504, 2304, 16384, 16384));

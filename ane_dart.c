@@ -1,62 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* Copyright 2026 Joshua Warren
- * Adapted for standalone Fairydust 7.1.13+ T8103 overlay where apple-dart
- * manages dart0 while dart1/dart2 share its TTBR and AIC IRQ 417 stays masked.
- */
+/* Copyright 2026 Joshua Warren */
 
 #include <linux/gfp.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
-#include <linux/iopoll.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
 
 #include "ane_dart.h"
-
-static void ane_dart_start_invalidate(void __iomem *regs)
-{
-	writel(0x1, regs + DART_T8020_STREAM_SELECT);
-	writel(DART_T8020_STREAM_COMMAND_INVALIDATE,
-	       regs + DART_T8020_STREAM_COMMAND);
-}
-
-static int ane_dart_wait_invalidate(struct ane_device *ane, void __iomem *regs,
-				    int bank)
-{
-	u32 cmd;
-	int ret;
-
-	ret = readl_poll_timeout_atomic(regs + DART_T8020_STREAM_COMMAND, cmd,
-					!(cmd & DART_T8020_STREAM_COMMAND_BUSY),
-					1, 100);
-	if (ret)
-		dev_err(ane->dev, "DART bank %d TLB invalidate timed out\n",
-			bank);
-	return ret;
-}
-
-void ane_dart_invalidate_all_locked(struct ane_device *ane)
-{
-	lockdep_assert_held(&ane->iommu_lock);
-	/* Independent banks share page tables. Start both invalidations
-	 * before the synchronous primary flush, then check both completions.
-	 */
-	ane_dart_start_invalidate(ane->dart1);
-	ane_dart_start_invalidate(ane->dart2);
-	iommu_flush_iotlb_all(ane->domain);
-	ane_dart_wait_invalidate(ane, ane->dart1, 1);
-	ane_dart_wait_invalidate(ane, ane->dart2, 2);
-}
-
-void ane_dart_invalidate_all(struct ane_device *ane)
-{
-	mutex_lock(&ane->iommu_lock);
-	ane_dart_invalidate_all_locked(ane);
-	mutex_unlock(&ane->iommu_lock);
-}
-
-#define DART_T8020_ERROR_STREAM_MASK GENMASK(27, 24)
-#define DART_T8020_UNMANAGED_SID15_NOTTBR 0x8f000001U
 
 bool ane_dart_faulted(struct ane_device *ane, u64 *iova, u32 *status, int *bank)
 {
@@ -67,16 +18,6 @@ bool ane_dart_faulted(struct ane_device *ane, u64 *iova, u32 *status, int *bank)
 
 		if (!(err & DART_T8020_ERROR_FLAG))
 			continue;
-		if (i >= 1 && err == DART_T8020_UNMANAGED_SID15_NOTTBR) {
-			u64 addr = readl(regs[i] + DART_T8020_ERROR_ADDR_LO) |
-				   ((u64)readl(regs[i] + DART_T8020_ERROR_ADDR_HI) << 32);
-
-			dev_info_once(ane->dev,
-				      "ignoring unmanaged dart%d stream-15 NO_TTBR latch (status=%#x iova=%#llx)\n",
-				      i, err, addr);
-			writel(err, regs[i] + DART_T8020_ERROR);
-			continue;
-		}
 		if (bank)
 			*bank = i;
 		if (status)
@@ -182,11 +123,6 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 		}
 		goto refuse;
 	}
-	ane_dart_invalidate_all_locked(ane);
-	/* On the polled overlay apple-dart IRQ 417 stays masked, so clear
-	 * the W1C fault latch after installing the drain page and flushing
-	 * TLBs before resuming the completion poll.
-	 */
 	ane_dart_clear_faults(ane);
 	mutex_unlock(&ane->iommu_lock);
 
@@ -231,6 +167,5 @@ void ane_dart_release_scratch(struct ane_device *ane,
 		__free_page(scratch[i].page);
 		scratch[i].page = NULL;
 	}
-	ane_dart_invalidate_all_locked(ane);
 	mutex_unlock(&ane->iommu_lock);
 }
